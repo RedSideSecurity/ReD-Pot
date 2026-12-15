@@ -1,5 +1,265 @@
 # Changelog
 
+## 1.0.2 — Community Edition — 2026-12-15
+
+Stability release for busy and internet-facing managers. A 1.0.1 manager on a public server stores every internet
+scan as an event, and many of them also open an incident and a host entry. After one to two weeks the console could
+no longer load its pages. 1.0.2 keeps the console fast on large databases, handles internet background noise, and
+adds retention for every kind of record.
+
+**Upgrading from 1.0.0 or 1.0.1:** in place, keeping persona, baits, admin token, enrolled sensors and the database.
+On the manager first, then on every remote sensor: `git pull` (or check out v1.0.2), then `sudo ./install.sh update`.
+The updater checks free disk space before it changes anything. The database is not rewritten: 1.0.2 adds tables and
+indexes and rebuilds its map history in the background. See "Upgrading" in `docs/INSTALL.md`.
+
+> **The update asks which event retention to use.** 1.0.2 keeps events 30 days by default (1.0.1: 90 days). Before
+> "Update now?" the installer shows the stored events, the age of the oldest one and about how many events the first
+> clean-up would delete, and offers 30 days or the current value (90 days, or `console.retention_days` from
+> `rpot.json`, at most 90). Unattended: `sudo ./install.sh update --yes --events-days N` (3 to 90); without it an install
+> that set `console.retention_days` keeps it and others switch to 30 days. The clean-up starts about 5 minutes after the
+> console starts. Change it later with `sudo ./install.sh retention --events-days N`. The database file does not shrink
+> when old rows are deleted: SQLite reuses the freed space for new data.
+
+### Changed
+- **Retention now covers every kind of record.** Events are kept 30 days by default (3 to 90 days, set with
+  `sudo ./install.sh retention --events-days N`). Alert records are kept 90 days and incidents and hosts 365 days;
+  these two are fixed in the Community Edition. Low-level incidents (L1-L2) that nobody acknowledged, closed or
+  annotated are removed together with their events. In 1.0.1 incidents and hosts were never removed.
+- **Old data is removed in small steps.** The clean-up runs about 5 minutes after the console starts and then every
+  6 hours. Each step is sized by time, not by a fixed number of rows: it aims at about a quarter of a second of
+  database write time (at most 5,000 rows) and then lets waiting event intake in, so intake and console changes keep
+  running during a large clean-up even on a slow disk. When more old data is left at the end
+  of a run (for example right after an update or after you lowered the retention), the clean-up repeats every
+  15 minutes until it has caught up.
+- **The clean-up pauses when the clock jumps.** Each run compares the system clock with the kernel's boot clock. If
+  the clock moved more than one day further than the time that really passed (after a reboot: if the unexplained
+  part alone would delete more than half of the events or of the L3+ incidents), nothing is deleted, an L4 manager
+  incident ("Retention paused: the system clock jumped forward") opens, and the console shows a notice. The pause
+  stays until you resume it: after you checked the clock, run `sudo ./install.sh retention --resume`. Changing the
+  retention with `install.sh retention` does not trigger the pause and also ends it.
+- **Incident, alert record and event numbers are never reused.** Before, the clean-up could delete the newest
+  incident and the next one got the same number, so an old `alerts.json` / SIEM line or link pointed at a different
+  incident.
+- **Events, incidents and hosts load page by page.** Events show 100 per page, incidents 300 and hosts 200, each with
+  *Load more*. A search that reads too much in one go stops early and offers *Continue search* ("searched back to
+  &lt;time&gt;"). The incident detail shows its newest 500 events and the host detail its newest 200, each with
+  *More events*. The Hosts list is sorted by last activity (1.0.1: by level).
+- **Dashboard counters and maps use hourly summaries** instead of re-reading every event. After an update from
+  1.0.0 / 1.0.1 these summaries are rebuilt in the background; until then the console shows "Map and counter history
+  is being rebuilt in the background". On a large database the incident indexes can also be built a few minutes
+  after the start ("The incident list is being indexed").
+- The *Attackers* counter counts sources with an L3+ incident active in the selected range (1.0.1: sources that sent
+  an L3+ event in the range).
+- Maps keep higher levels first when they have to cut: with very many low-level sources in one hour, L1-L2
+  source/decoy pairs are grouped, and the map says so. L3+ and honeytoken sources are always shown.
+- **7-day and 30-day world maps are computed in the background.** On a busy database a 30-day map can take minutes
+  to compute. The console now shows the last computed map at once and recomputes it in the background: a 7-day map is
+  at most 5 minutes old, a 30-day map at most 15 minutes, and the map says "As of &lt;time&gt;". The first time a long
+  range is opened after a start, the map says it is being computed and fills in on a later refresh. The live feed and
+  the decoys on the map are always current. Maps up to 24 hours are unchanged.
+- **Network map with Internet sources:** at most 300 public sources are drawn one by one (highest level first, then
+  newest). The others are collapsed into one "+N Internet sources" node with one connection per decoy, and the map
+  says so. Internal sources are never collapsed.
+- **The console refreshes one request at a time** and waits longer when the manager is slow (up to 60 s between
+  refreshes). A panel that the manager answers with "busy" shows "Manager busy, retrying" and keeps its data.
+- Event intake writes fewer database statements per event (each source's incident and host entry is updated once
+  per batch). Decoys send up to 500 events or 2 MiB per request while they have a backlog.
+- **Event intake stays fast on a large database.** When several decoys send at the same time, the manager writes
+  their batches in one database commit, waiting at most 150 ms for others to join. Each decoy's batch is still stored
+  completely or not at all, and the decoy gets its answer only after the commit that holds its batch. A batch the
+  manager cannot store within 8 s (for example while it builds an index after an update) is answered with an error
+  before the decoy gives up (10 s) and is never stored later; the decoy resends it, so no event is counted twice. The
+  "last seen" time of an incident or host is saved at most once a minute per entry while events keep arriving (the
+  newest value is kept in memory and saved within a minute and when the manager stops), so incident and host lists
+  can show a "last seen" up to one minute old. The daily map history is built once an hour instead of with every batch.
+- Event fields nested deeper than 4 levels are stored as capped JSON text; invalid characters (lone UTF-16
+  surrogates) are replaced with U+FFFD at the decoy and again at the manager, so one bad event can no longer make the
+  manager refuse a whole batch.
+- **The prebuilt image is now checked by its digest.** The installer used to download
+  `ghcr.io/redsidesecurity/red-pot:<version>` by its tag and accept it when a label inside the image matched your
+  checkout, a label that whoever builds the image sets. It now reads the image digest from `red-pot-image.json`,
+  which the release publishes on the GitHub Release page after the image passed its checks, and downloads the image
+  by that digest. Docker checks the content against it, so an image pushed later under the same tag is never used.
+  The label check stays as an extra. If the digest cannot be read (no internet, GitHub unreachable, a version that
+  was never released) or your checkout differs from the release, the installer builds the image locally from your
+  checkout as before. To install a server without internet access, see "Servers without internet access" in
+  `docs/INSTALL.md`.
+- The image is built on a fixed `python:3.13-slim` base (pinned by digest), so a later change to that tag cannot
+  change a release build.
+
+### Added
+- **Internet noise gate.** On a decoy with a public address (or on the manager's own address when the install has a
+  public IP), low-level events (L1-L2) from public sources no longer open an incident, a host entry or an alert. They
+  are counted on the dashboard, the maps and the *Deception* view ("Internet noise last 24 h: N received, M stored").
+  A sample is still stored as events: the first 20 per decoy, event type and hour, plus the first event of each
+  source, up to 2,000 sources per decoy, type and hour. Port scans, brute force and anything at L3 or above still open
+  incidents. Decoys on private addresses and allow-listed sources are not affected. Configure it with
+  `sudo ./install.sh noise` (`--off`, `--max-level 1..2`, `--sample 0..1000`, `--sources 0..20000`).
+- **Alert level for public sources.** On internet-facing decoys, public L3 activity still opens an incident, but an
+  alert record and an `alerts.json` line are written only from L4. Set it with
+  `sudo ./install.sh noise --alert-level 3..5`; the higher of this and `alerts.min_level` applies. Decoys on private
+  addresses and internal sources keep `alerts.min_level`.
+- **Decoy event flood limits.** A decoy logs at most 50 events per second of bulk types (connects, TLS failures,
+  web requests, ...) and 60 per minute per type and source, and 100 other events per second. What it skips is
+  counted and reported once a minute (*Deception*: "Flood limit last 24 h: N events suppressed"). Honeytoken, bait
+  and decoy-health events (`conn.flood`, `resource.exhaustion`, `smb.pipe_flood`) are never limited, except over UDP
+  (Kerberos on UDP 88, forgeable source): a bait account named without its password, and a correct bait password from
+  a source not seen over TCP, at most 5 events each per bait account per minute, the rest counted with its top
+  sources (over TCP never limited). L4+ events
+  (commands, file reads, sensitive web paths, ...) are limited only to 10 per second per event type and source (the
+  first always passes; the rest is counted and the source still gets its incident), and the first 30 per minute of each L3 type and source always pass, from a
+  budget of that type's own. UDP events (DNS, CLDAP, NetBIOS, NTP, Kerberos over UDP), whose source address can be
+  forged, have budgets and counters apart from everything else, so a spoofed UDP flood cannot hide another source's
+  connects, logins or commands, and port-scan detection keeps working during it. What the attacker sees does
+  not change. Set the limits per host with `sudo ./install.sh decoy-limits` (`--bulk-rate`, `--other-rate`,
+  `--per-source-min`, `reset`).
+- **Low-disk protection.** The console checks the free space of its data volume every minute. Below 5 % (at least
+  1 GiB) free, L0-L2 events are counted but not stored as event rows (incidents and hosts are still updated). A
+  source the manager has not seen before gets an incident and a host entry only for its first event per decoy, event
+  type and /24 (IPv6: /64) per hour, at most 200 new sources per decoy per hour, and at most 5,000 L3 events per
+  decoy per hour are stored as rows; the rest is counted. L4+ events and honeytokens are always stored. Below 2 % (at
+  least 256 MiB) free, the manager stores only L4+, honeytoken, bait and decoy-health events (L4+ at most 30 per
+  minute per decoy, type and source); each decoy keeps the rest in its local undelivered log. In both states a
+  "bait account targeted" event that may come from a forged (UDP) source opens an incident for a new source only
+  within its own budget (100 new sources per decoy per hour). Below 0.5 % (at least 64 MiB) free, the manager
+  refuses every decoy request with HTTP 503 and stores nothing, so the disk never fills up completely; decoys keep
+  their events locally. Each step opens or raises an L4 manager incident and shows a notice. Normal operation
+  resumes with 1 % more free space. In a low state the free space is checked every 5 seconds.
+- **Safer updates.** `install.sh update` prints the database size, the free space and the estimated time before it
+  asks, and refuses (with the numbers) when the backup would not fit. `--backup-dir PATH` puts the database copy on
+  another disk. `--no-db-backup` skips the database copy as a last resort, only after you type
+  `UPDATE WITHOUT DATABASE BACKUP` on a terminal (`--yes` never replaces it). The backup copy and its check (`PRAGMA quick_check`)
+  run with a time limit based on the database size and the free memory, print a progress line every 30 seconds, and
+  the estimate says honestly when the check may take long (on a slow disk without enough free memory about 15 minutes
+  per GiB) and what makes it faster. Before it asks, it also estimates how many events the first clean-up would
+  delete and lets you choose the event retention (`--events-days N` when unattended); the choice is written before the
+  new console starts. After the update the installer says how long the background map history rebuild takes, from
+  the number of kept events at a planning rate of about 4,000 events per second (with an upper bound for a busy
+  server), and how to follow it: the console banner and the console log show the events left and the time left. The
+  estimate errs on the long side: in the lab, a 4-week database with 9.8 million events was estimated at about
+  42 minutes and rebuilt in 27 minutes.
+- **A failed update cleans up after itself.** When the update stops before it changed anything (backup refused, out
+  of time or failed, image download failed, Ctrl-C during the copy), the backup that attempt created is removed and
+  the installer says so. After a rollback the backup is kept and the installer prints where it is, its size and the
+  command to remove it later. Incomplete backups of earlier attempts are listed with the same command.
+- Updates from 1.0.0 (also with the hotfix image `rpot:1.0.0-hotfix1`) and from 1.0.1 go directly to 1.0.2.
+- `sudo ./install.sh retention`, `noise` and `decoy-limits` show the current values when run without options.
+- `sudo ./install.sh version` prints the installer version and the version of each install it finds;
+  `rpotctl.py version` (in the image: `docker run --rm rpot:1.0.2 ctl version`) prints the version and edition.
+- The console header shows the version and edition to logged-in admins (not on the login page or wall screens).
+- *Deception* has a read-only *Data retention and storage* card: retention per record type, clean-up state,
+  database size and free disk space.
+- Small gray "Available in Enterprise" labels next to features that ReD-Pot Enterprise adds (full-text search,
+  alert rules and notifications, per-type retention, disk guard and more). They are plain links to
+  https://redpot.redside.io/. Nothing is loaded until you click one, and they are hidden on wall screens.
+- Console API: `/api/events`, `/api/incidents` and `/api/hosts` return pages (`rows`, `next`, `partial`,
+  `scanned_to_ts`); `?v=1` returns the 1.0.1 list shape for this release. Too many parallel heavy requests get HTTP
+  429 `{"error": "busy"}` with `Retry-After: 2`; a malformed cursor gets HTTP 400 `{"error": "bad_cursor"}`. See
+  `docs/API.md`.
+
+### Fixed
+- **The console stopped loading on large databases.** On a busy public manager (lab: 350,000 events a day) the
+  dashboard took minutes per refresh after 14 days and never finished after 28 days. The causes were full-table
+  reads in the hosts list, the incident feed, the summary counters, the *Deception* tab, the event list and the
+  maps, plus overlapping refreshes. Every list now reads an index range with a per-request budget, and counters and
+  maps read hourly summaries.
+- Retention held the database lock for one large `DELETE`, which could block event intake for minutes. Incidents
+  and hosts were never removed, so the database grew without limit.
+- **The first start after the update no longer risks the 90-second health check.** On a large database the new
+  indexes were built before the console answered (lab, 4-week database: about 61 seconds), so a slightly bigger
+  database or a slower disk made the update look failed and roll back. The console now spends at most 10 seconds on
+  index builds before it answers. Any index that does not fit is built in the background a few minutes later
+  (interrupted cleanly if it would hold the database for more than 45 seconds; nothing is half-built, and it is
+  tried again 6 hours later).
+- **Exporting one day from a large database is fast again.** On a 4-week database (about 545,000 incidents) a
+  one-day export took 43 to 48 seconds, even for a day without data, because finding the day's incidents read almost
+  every incident in the database. The export now reads only the incidents active on or after that day, using a new
+  index that is built in the background after the update like the other new indexes. Until it is built, an export
+  reads the incidents once in order, as in 1.0.1.
+- **Forged-source UDP requests no longer flood the console.** Spoofed Kerberos requests over UDP 88 (and CLDAP,
+  DNS, NetBIOS, NTP) opened an incident, a host entry and an alert per forged address; a decoy now takes UDP events
+  from at most 5 new sources per minute and only counts the rest (top sources), while sources seen over TCP stay
+  fully visible. Name-lookup traffic (DNS, CLDAP, NetBIOS, NTP) and Kerberos/login traffic have separate budgets, so
+  NetBIOS broadcasts on a busy network or a forged DNS flood cannot use up the budget for Kerberos requests.
+- **A stolen bait password used over UDP is always reported.** A few forged UDP packets a minute could use up the
+  new-source budget above, and a Kerberos logon over UDP 88 with a correct bait password then produced no event and
+  no incident. A correct bait secret over UDP no longer depends on that budget: the first 5 uses per bait account
+  and minute are reported as usual (L5, marked "source address unverified (UDP)"). If someone who knows a bait
+  password sends more from forged addresses, the rest is counted and the decoy's incident is raised to L5 ("Bait
+  secret used on &lt;decoy&gt; over UDP") with an alert, so the use is visible even then.
+- Kerberos over UDP: a correct bait password gets "response too big" (as on a real domain controller, the client then
+  retries over TCP), so no ticket is issued. The events said "TGT issued" and "successful login"; they now say
+  "correct password, no ticket issued (UDP)" and no login event is created. The alert level stays L5.
+- **The console no longer outgrows its 384 MB memory limit.** Each of the console's request threads (about 50) kept
+  its own database cache of up to 8 MB for as long as the console ran, and memory the database freed under event
+  intake was not given back to the system. After dashboard use plus intake the console sat at its limit and did not
+  go back down: with swap it became slow (intake, health check, the incidents tab), without swap the system could stop
+  it. Now a request gives its database cache back when it ends, free memory is returned to the system every
+  20 seconds, and the image uses fewer memory pools (`MALLOC_ARENA_MAX=2`). Lab, 4-week database (2.8 million events),
+  dashboard reads plus 300 events per second: at most about 110 MB instead of about 375 MB.
+- The update backup copied the whole database without checking free space, and on a server with one disk it could
+  fill the disk under the running console.
+- `uninstall --purge-image` now also removes the `ghcr.io/redsidesecurity/red-pot:<version>` tag of the installed
+  and of the installer's version (only those tags; an image still in use is reported, not forced). The update's
+  "previous image" hint lists both tags.
+- **Unauthenticated requests can no longer fill the console's memory.** On the sensor API, a 32 KB compressed request
+  was unpacked to 32 MB and parsed before any credential check: one request cost the console about 210 MB, and three
+  at once pushed it to its memory limit and into swap. On the web UI, one 8 MB login form cost 240 MB or more. Now:
+  - Event uploads are checked for a valid sensor key before their body is read. A compressed body is unpacked as a
+    stream and refused (HTTP 413) as soon as it passes 4 MB, twice the largest batch a decoy sends. At most two large
+    uploads are unpacked at a time; others get HTTP 503 and the decoy retries.
+  - Enrollment requests (the one-time token is inside the body) are limited to 16 KB, also after unpacking.
+  - The login form is limited to 4 KB and every other web UI request to 64 KB, checked before the body is read.
+    The web server refuses larger bodies on their declared size, and a body the console did not need is discarded
+    in small pieces instead of being read into memory at once.
+  - Lab: each of these requests now adds no measurable memory to the console.
+- **Exports use less memory and a too-large range is refused sooner.** The export streams in smaller pieces (lab,
+  110 MB export: about 5 MB of extra console memory instead of about 34 MB). The size check stops as soon as the
+  export is over its 200 MB limit (the row counts in the answer stay exact), so a too-large range answers quickly
+  instead of reading every row of the range first. An export download that the browser or client cancels now leaves
+  one short line in the console log instead of an error traceback.
+- **The Linux decoys' SSH shell no longer gives itself away after login.** The first recon commands an intruder
+  types showed it was not a real server: no `/etc/os-release`, no `df` or `free`, `$((1+1))` failed, `sudo -n`
+  asked for a password, `/var/www` was empty and `/etc/passwd` had 4 lines. The shell now shows one consistent
+  machine that matches the decoy's persona (Ubuntu 22.04 for the web and DNS decoys, Debian 12 for the backup
+  decoy): distribution files, kernel, a full account list with the bait users and their homes, disks, memory,
+  CPUs, processes and uptime from the same boot time, network interfaces with the FQDN of the HTTPS certificate,
+  listening ports that match a scan, and a web root that holds the site the web decoy serves. It understands
+  arithmetic, loops and `if`, wildcards and the common recon tools, and `sudo` behaves like a real `sudo` (no
+  prompt with `-n`, the password is not echoed, three tries). The machine is the same on every login and differs
+  between installs. As before, nothing typed is executed and every command is logged; mistyped `sudo`/`su`
+  passwords are logged masked, like failed logins.
+- **One command line in the decoys' SSH shell can no longer take the decoy down.** After login, an intruder could make
+  the web decoy run out of memory (a huge `printf` field width, a variable doubled in a loop) or stall every service
+  of the decoy with a regular expression that backtracks for a long time (`grep`, `sed`, `awk`, `[[ =~ ]]`, `pgrep`).
+  Variables, expansions and the data one command reads or writes now have a size limit, and a regular expression
+  that could run long is matched by a linear-time matcher, with a CPU limit per command line. Past a limit the
+  command fails with the out-of-memory error the real tool prints. Every command is still logged. The variable
+  limits also cover `let`, `cd` and very long variable names, and file names the shell keeps in memory are limited
+  like on Linux. A whole command line (every command, loop pass, `find`, wildcard and regular expression) has a CPU
+  time budget; a line that goes past it stops like a killed job (`Killed`, exit status 137) and the session goes
+  on, and long lines give the decoy's other services regular turns to run. `find /` and `ls -l` over many paths
+  also cost a lot less CPU.
+- Web decoy: requests for `.htaccess`/`.htpasswd` get 403 like a stock Ubuntu Apache, and the portal's style sheet
+  that the SSH shell shows is served.
+- **Hidden admin ports no longer stand out by TTL.** When the manager shares its address with a Windows decoy, a
+  scan from an address that is not on the admin allow-list got a reset with TTL 64 from the web UI and sensor API
+  ports, while every other closed port of that "Windows" address answered with TTL 128. Allowed sources saw TTL 63
+  on the console's answers. These packets now leave with TTL 128 too. Linux decoys keep TTL 64.
+- **The Linux decoys' SSH service no longer gives itself away before login.** It announced OpenSSH 8.9p1 (9.2p1 on
+  the backup decoy) but offered the algorithm lists of the Python SSH library, so one `nmap --script ssh2-enum-algos`
+  showed it was not OpenSSH (CBC and 3DES ciphers, `hmac-md5`, a post-quantum key exchange from OpenSSH 9.9). It now
+  offers the key exchange, host key, cipher, MAC and compression lists of a stock OpenSSH server in OpenSSH's order,
+  including `curve25519-sha256`, `diffie-hellman-group18-sha512`, working group exchange, `hmac-sha1-etm@openssh.com`
+  and delayed `zlib@openssh.com` compression, and RSA host key signatures first. Still missing, because the library
+  cannot do them: `sntrup761x25519-sha512@openssh.com`, `chacha20-poly1305@openssh.com` and the `umac` MACs.
+- **One bad event from a decoy key can no longer break the Events view.** The sensor API accepted `NaN` and
+  `Infinity` as numbers and any text as the event source; the console then sent a bare `NaN` that the browser could
+  not read, so "All events" failed until the row aged out, and alerts.json got lines that were not JSON. A batch with
+  `NaN`/`Infinity` is now refused (HTTP 400), an event whose `src_ip` is not one IPv4/IPv6 address is dropped (the
+  rest of the batch is stored), and both leave one line in the console log per decoy and minute. Rows stored before
+  this fix are shown, with such values as text.
+
 ## 1.0.1 — Community Edition — 2026-11-16
 
 Bug-fix release from the 1.0.0 live test. No configuration or database change (`rpot.json` schema version 2).
@@ -146,11 +406,11 @@ configuration made by an older version.
 
 ### Changed
 - SSH decoy: an open interactive shell is no longer closed when no further channel is opened within 60 s.
-- **Connection floods (pentest F-02):** one decoy-wide connection budget for every TCP service, SMB and HTTP included
+- **Connection floods:** one decoy-wide connection budget for every TCP service, SMB and HTTP included
   (250 concurrent, 20 per source IP, thread ceiling 320 under the container's 384); SMB sessions without a named logon
   idle out after 60 s. A listener no longer dies when the decoy runs out of threads: that client is dropped and the
   listener keeps serving. Sources that hit a cap raise a level-3 `conn.flood` event (once a minute per source).
-- **SMB named-pipe flood (pentest N-3):** SMB named pipes (`\srvsvc`, `\wkssvc`) no longer start a thread each; RPC
+- **SMB named-pipe flood:** SMB named pipes (`\srvsvc`, `\wkssvc`) no longer start a thread each; RPC
   requests are answered in the SMB session's own thread. Every open pipe is charged to the decoy's connection budget:
   at most 8 per SMB session, 16 per source IP, 128 per decoy, and none once the decoy is within 32 threads of its
   thread ceiling (a pipe is refused before a new client is). A refused open gets `STATUS_INSUFFICIENT_RESOURCES`; the
@@ -173,8 +433,8 @@ configuration made by an older version.
   (`xn--`) domain labels are refused with a hint. `--domain` is required with `--yes` (no default domain).
   The NetBIOS name is the first domain label without hyphens (`corp.ararat-bank.am` → `ARARATBANK`); when that is
   longer than 15 characters, its first word (`northwind-traders-intl.com` → `NORTHWIND`). Before: `ARARAT-BANK`,
-  or a 15-character cut such as `REDSIDE-SECURIT` (pentest F-04).
-- **Fewer honeypot tells** (pentest F-04, F-05):
+  or a 15-character cut such as `REDSIDE-SECURIT`.
+- **Fewer honeypot tells** (found in a penetration test):
   - Bait files are dated per file at office-hours times with their own minutes and seconds (before, every file carried
     the install time's seconds). `.docx` baits have Word-like metadata: author and editor from the staff list, created
     and modified dates matching the file date, `app.xml`, and ZIP entries dated like Word's (no install time).
@@ -228,7 +488,7 @@ configuration made by an older version.
   style 19-byte serial and a 1-year validity from a backdated issue date. TLS follows Windows Server 2019 (1.0 to 1.2,
   no 1.3, Schannel cipher order). The Linux web decoy's HTTPS now looks like Apache's default SSL site on Ubuntu
   22.04: the "snakeoil" self-signed certificate, TLS 1.2 and 1.3 only, `HIGH:!aNULL` with client cipher order.
-- **Web decoy errors look like Apache (pentest N-4):** unusual or malformed requests no longer get Python
+- **Web decoy errors look like Apache:** unusual or malformed requests no longer get Python
   `http.server` pages. Error responses use Apache 2.4.52's error documents, reason phrases and header order
   (`Date`, `Server`, ..., `Content-Type: text/html; charset=iso-8859-1` last) with the `Apache/2.4.52 (Ubuntu) Server
   at <host> Port <port>` footer, where host and port come from the request's Host header. Request handling follows
@@ -260,7 +520,7 @@ configuration made by an older version.
 - Upgrade code for v0.3 databases and configurations.
 
 ### Security
-- **SMB `IPC$` is pipe-only** (pentest F-01, critical): before, an anonymous session could list and download the
+- **SMB `IPC$` is pipe-only** (critical): before, an anonymous session could list and download the
   decoy's working directory (the ReD-Pot source) through `IPC$`. Now only the `srvsvc`/`wkssvc` pipes open there;
   any other name is "not found", the share root is "access denied" and a listing is refused. `IPC$` is backed by an
   empty directory, `ADMIN$`/`C$` are never mapped to a directory, the decoy process runs from an empty directory,

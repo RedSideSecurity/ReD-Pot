@@ -86,7 +86,7 @@ class TestConcurrentIngestAndReads(unittest.TestCase):
         return ts, errors, calls
 
     def test_parallel_reads_without_ingest(self):
-        """QA vm1 control run: parallel API reads alone (no ingest) broke graph, incidents and summary in 1.0.0."""
+        """QA lab VM control run: parallel API reads alone (no ingest) broke graph, incidents and summary in 1.0.0."""
         e = self.e
         jobs = [("incidents", lambda: e.incidents(24 * 7, 2, "open"))] * 3 + [("summary", lambda: e.summary(24))] * 3 + \
                [("graph", lambda: e.graph(24, 3, "internal"))] * 2
@@ -98,7 +98,7 @@ class TestConcurrentIngestAndReads(unittest.TestCase):
             self.assertGreater(calls.get(k, 0), 0, calls)
 
     def test_ingest_batch_is_atomic_under_concurrent_reads(self):
-        """QA vm1: a batch answered 500 had been PARTLY committed (another thread's statement ended the transaction),
+        """QA lab VM: a batch answered 500 had been PARTLY committed (another thread's statement ended the transaction),
         so the sender's retry stored duplicates. Now a failing batch stores nothing, also while readers run."""
         e = self.e
         real = e._one
@@ -198,8 +198,7 @@ class TestApiMemo(unittest.TestCase):
         self.assertEqual(out, [{"v": 1}] * 5)
         self.assertEqual(self.e.memo(("k",), slow), {"v": 1})   # within the TTL: reused
         self.assertEqual(len(n), 1)
-        exp, val = self.e._memo[("k",)]
-        self.e._memo[("k",)] = (0, val)                                # expired
+        self.e._memo[("k",)].fresh = 0                                 # expired
         self.assertEqual(self.e.memo(("k",), slow), {"v": 2})          # computed again
         r = self.e.memo(("k2",), lambda: {"a": 1})
         r["a"] = 2                                         # callers get a copy: the cached value is not changed

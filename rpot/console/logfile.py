@@ -12,6 +12,8 @@ import shutil
 import threading
 from datetime import datetime, timezone
 
+from rpot.common.jsonsafe import dumps_safe
+
 
 class JsonlLog:
     def __init__(self, directory, name, max_mb=50, keep=90):
@@ -30,7 +32,7 @@ class JsonlLog:
             return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     def write(self, record, now=None):
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+        line = dumps_safe(record, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"   # R-4: no bare NaN
         now = now or datetime.now(timezone.utc)
         today = now.strftime("%Y-%m-%d")
         with self.lock:

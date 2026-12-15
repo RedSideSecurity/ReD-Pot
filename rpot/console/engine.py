@@ -4,6 +4,7 @@ host attribution and query helpers for the UI/API.
 Alerts never leave the manager: each one is a line in alerts.json (if enabled) and a row in the
 alert_records table (the source for Export). There is no outbound delivery of any kind."""
 import ipaddress
+import itertools
 import os
 import json
 import re
@@ -14,13 +15,20 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
-from rpot.console.scoring import Scorer, score, describe, top_holders, LEVEL_NAMES
+from rpot.console.scoring import Scorer, score, describe, top_holders, LEVEL_NAMES, gate_level, sampled_data
+from rpot.console import noise
 from rpot.console.geo import Geo
 from rpot.console.logfile import JsonlLog
 from rpot.console.fleet import Fleet
-from rpot.console.dbconn import SharedDB
+from rpot.console.dbconn import ReadSlots, SharedDB
+from rpot.console import rollup, store
+from rpot.console.groupcommit import GroupCommit, WINDOW_S
+from rpot.console.reads import EvFilter, ReadsMixin
+from rpot.console import retention
+from rpot.console import memo
 from rpot.common.edition import MAX_DECOYS
 from rpot.common.iputil import ip_obj, norm_ip
+from rpot.common.jsonsafe import dumps_safe, loads_lenient
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events(
@@ -87,6 +95,16 @@ HEALTH_MAX = 64                     # bound on the per-decoy service health map
 GAP_TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
 
 
+def _stored_data(text):
+    """An events.data cell as a dict. R-4: rows stored before 1.0.2 may hold NaN / Infinity (shown as text) or text
+    that is not a JSON object; one such row must never break a drawer or the live feed."""
+    try:
+        v = loads_lenient(text or "{}")
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return v if isinstance(v, dict) else {"value": v}
+
+
 def cap_note(old, line):
     """Append `line` to an incident note and keep only the newest NOTE_MAX_LINES lines / NOTE_MAX_BYTES chars.
     O(1) in the size of `old` (only its tail is looked at), so a note can never grow without bound."""
@@ -132,7 +150,82 @@ def iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
-class Engine:
+class BatchCtx:
+    """State of one write transaction (an ingest batch, or one watchdog write). Ingest reads each source's open
+    incident and host row once per batch, applies every event's change in memory and writes each touched row once
+    at the end of the batch (Engine._flush_ctx, just before COMMIT). A rolled-back batch just drops the object.
+
+        acc    rollup accumulator (rollup.Acc)
+        inc    src -> open incident (dict, '_sensors' = parsed path list) or None (no open incident)
+        dirty  incident id -> the dict to write back
+        host   src -> host row (dict, 'names' parsed) or None (no row yet)
+        hdirty src -> True (new host: INSERT) / False (UPDATE)
+        lts    RC-63 F3: ("i", incident id) / ("h", ip) -> last_ts NOT written by this batch (deferred), or None (the
+               batch wrote it): merged into Engine.lts when the batch's transaction (or savepoint) is kept
+    """
+    __slots__ = ("acc", "inc", "dirty", "host", "hdirty", "id_checked", "lts")
+
+    def __init__(self, acc):
+        self.acc, self.inc, self.dirty, self.host, self.hdirty = acc, {}, {}, {}, {}
+        self.id_checked = False         # the event id high-water mark was checked in this transaction (store.next_id)
+        self.lts = {}
+
+
+LTS_EVERY = 60.0        # s: incidents / hosts last_ts written at most this often per row while ingest runs (D-257 F3)
+LTS_MAX = 50_000        # deferred rows at most; beyond, last_ts is written at once
+
+
+class LastTs:
+    """RC-63 F3 (D-257): incidents.last_ts and hosts.last_ts are in indexes (inc_lvl, inc_src, hosts_last); rewriting
+    them for every batch moved a random index leaf per row and batch. While `on` (the group-commit writer runs), an
+    ingest batch writes last_ts only when it is LTS_EVERY s or more past the stored value; the exact newer value is
+    kept here and written by flush() (every LTS_EVERY s by the writer thread, and at shutdown). Readers of the UI see
+    last_ts up to LTS_EVERY s old; ingest itself reads the exact value (Engine overlays it on the rows it loads).
+
+        staged     values of the open group transaction (kept only if it commits)
+        committed  values of committed transactions that are not yet in the database
+    Keys: ("i", incident id) / ("h", ip). A None value = written to the database (drops the deferred value)."""
+
+    def __init__(self):
+        self.on = False
+        self.staged, self.committed = {}, {}
+
+    def get(self, key, ctx=None):
+        for layer in ((ctx.lts if ctx is not None else None), self.staged, self.committed):
+            if layer and key in layer:
+                return layer[key]
+        return None
+
+    def defer_ok(self):
+        return self.on and len(self.committed) + len(self.staged) < LTS_MAX
+
+    def stage(self, lts):
+        self.staged.update(lts)
+
+    def commit(self, lts=None):
+        """The transaction holding `staged` (and `lts`, a direct batch's own entries) committed."""
+        if lts:
+            self.staged.update(lts)
+        for k, v in self.staged.items():
+            if v is None:
+                self.committed.pop(k, None)
+            else:
+                self.committed[k] = v
+        self.staged = {}
+
+    def drop(self):
+        self.staged = {}
+
+    def take(self, limit):
+        return list(itertools.islice(self.committed.items(), limit))
+
+    def written(self, items):
+        for k, v in items:
+            if self.committed.get(k) == v:
+                del self.committed[k]
+
+
+class Engine(ReadsMixin):
     def __init__(self, cfg, db_path, geo_dir=None, log_dir=None):
         self.cfg = cfg
         self.db_path = db_path
@@ -145,6 +238,11 @@ class Engine:
         # B7 (1.0.1): every thread used this one connection; reads now use per-thread read-only connections (WAL),
         # everything else runs on it under self.lock (rpot/console/dbconn.py). Fleet gets the same wrapper.
         self.db = SharedDB(self.db, self.lock, db_path)
+        # rollups (CE 1.0.2): written in every ingest transaction, backfilled for older rows by the store walk
+        self.ru_state = rollup.State()
+        self._ctx = None                # BatchCtx of the open write transaction (ingest / watchdog)
+        with self.lock:
+            rollup.init_schema(self.db)     # additive DDL of the rollup tables (before the store start plan)
         tmpd = os.environ.get("SQLITE_TMPDIR")   # B8: the image points SQLite's temp files at the data volume
         if tmpd:
             try:
@@ -152,6 +250,21 @@ class Engine:
             except OSError as e:
                 print(f"[ReD-Pot manager] WARNING: SQLITE_TMPDIR {tmpd} cannot be created ({e}); big queries may fail",
                       flush=True)
+        # CE 1.0.2 store foundation (store.py): additive schema, inline / deferred indexes, backfill plan. Bounded:
+        # nothing here reads a whole big table; big work runs on the walk thread after the listeners are up.
+        self.retention = retention.Policy.from_cfg(cfg)    # D-234: events 3..90 d; alert records 90, incidents 365
+        self.store_plan = store.init(self.db)
+        rollup.init_mark(self.db)           # RC-63 F4: first hour whose daily pair rows come from the compaction
+        self.lts = LastTs()                 # RC-63 F3: deferred last_ts values (on while the writer runs)
+        try:
+            win = float((cfg.get("console") or {}).get("ingest_window_ms", WINDOW_S * 1000)) / 1000.0
+        except (TypeError, ValueError):
+            win = WINDOW_S
+        self.committer = GroupCommit(self, window=min(max(win, 0.0), 1.0))     # RC-63 F1: decoy batches
+        self._maint_next = {"lts": time.monotonic() + LTS_EVERY, "compact": 0.0}
+        self.walk = store.Walk(self, self.store_plan)
+        self.walk.register("rollup", self._ru_backfill, self._ru_apply, rollup.WALK_COLS)
+        self.slots = ReadSlots()            # heavy reads per client address / overall (Busy -> HTTP 429)
         self.scorer = Scorer()
         self._skew_warned = set()
         self._gap_state = {}            # decoy name -> [monotonic start, events.id, undelivered sum, first, last, reports]
@@ -164,23 +277,34 @@ class Engine:
         self.event_log = JsonlLog(ldir, "events", lc.get("max_mb", 50), lc.get("keep", 90)) if ldir and lc.get("events", False) else None
         self.allow = [ipaddress.ip_network(c, strict=False) for c in cfg.get("allowlist", [])]
         self.internal = [ipaddress.ip_network(c, strict=False) for c in cfg.get("internal_nets", [])]
-        self._memo_lock, self._memo, self._flight = threading.Lock(), {}, {}   # API result cache (memo)
+        self.memos = memo.Memo(self.MEMO_TTL, self.MEMO_MAX, self.MEMO_VALUE_MAX)   # API result cache (memo.py)
         self._int_lock = threading.Lock()   # is_internal LRU (created here: no first-call race between threads)
         self._int_nets, self._int_cache = tuple(self.internal), OrderedDict()
         self.fleet = Fleet(cfg, self.db, self.lock)
+        self.fleet.is_internal = self.is_internal       # Fleet.exposed_names(): internet-facing decoys
+        self.noise = noise.Gate(cfg, self.fleet, self.is_internal)
+        self.disk = noise.Disk(os.path.dirname(os.path.abspath(db_path)) if db_path and db_path != ":memory:" else ".",
+                               on_change=self._disk_changed)
+        self.lowdisk = noise.LowDiskCaps()      # RC-58: what a low state still turns into new rows
         self.db.executescript(ce_limit_sql())
         self.db.execute("INSERT OR REPLACE INTO ce_local(id, n) VALUES(1, ?)", (len(self.fleet.local_names()),))
         self.sensor_ips = self.fleet.sensor_ips() | {cfg.get("network", {}).get("console_ip")}
         # decoys with an open tamper incident are still "offline" after a console restart — otherwise the
         # watchdog would never note their return (the in-memory set used to start empty)
+        # Decoy-health incidents are the only ones without a source address: the inc_src range on src_ip IS NULL
+        # reads just them (never a scan of every incident; 1.0.2 start bound).
         self._offline = {r[0][7:] for r in self.db.execute(
-            "SELECT i.subject FROM incidents i WHERE i.subject LIKE 'sensor:%' AND i.status IN ('open','ack') AND "
+            "SELECT i.subject FROM incidents i INDEXED BY inc_src WHERE i.src_ip IS NULL AND i.subject LIKE 'sensor:%' "
+            "AND i.status IN ('open','ack') AND "
             "(SELECT e.type FROM events e WHERE e.incident_id = i.id ORDER BY e.id DESC LIMIT 1) = 'sensor.offline'")}
         self._seen_mono = {}            # decoy name -> time.monotonic() of its last report (B6: silence ignores clock jumps)
         self._wd_clock = (time.time(), time.monotonic())   # (wall s, monotonic s) of the watchdog's previous check
         if cfg.get("console", {}).get("watch_offline", True):
             threading.Thread(target=self._watch_sensors, daemon=True, name="sensor-watch").start()
             threading.Thread(target=self._retention, daemon=True, name="retention").start()
+            threading.Thread(target=self.disk.run, daemon=True, name="disk-watch").start()
+            self.walk.start()
+            self.committer.start()
         self._rdns_q = set()
         for s in cfg.get("sensors", []):
             self.db.execute("INSERT OR IGNORE INTO sensors(name, role, ip) VALUES(?,?,?)", (s["name"], s["role"], s["ip"]))
@@ -193,24 +317,169 @@ class Engine:
             self.db.execute("ALTER TABLE sensors ADD COLUMN health TEXT")   # per-service listener health (F-02)
 
     # ------------------------------------------------------------------ ingest
-    def ingest(self, events):
-        n = 0
+    def ingest(self, events, refused=None):
+        """Store a batch in its own transaction (direct path: UI canary beacons, tools, tests). Decoy batches go
+        through self.committer (group commit, RC-63 F1) which runs the same _ingest_req per request in a savepoint.
+        Disk state low2 (RC-58): only the events _low2_keep() takes are processed; the indexes of the others are
+        appended to `refused` (the sensor API answers them, the decoy logs them locally). Disk state stop (RC-70):
+        every event is refused (the sensor API answers 503 before this; this covers the race and direct callers)."""
         with self.lock:
-            self._pending_lines = []
             self.db.execute("BEGIN")
             try:
-                for ev in events:
-                    n += self._one(ev)
+                n, lines, ctx = self._ingest_req(events, refused)
+                self._ru_flush(ctx.acc)
                 self.db.execute("COMMIT")
             except BaseException:               # final review: also KeyboardInterrupt / SystemExit → roll back, re-raise
                 self.db.execute("ROLLBACK")
-                self._gap_state = {}        # may point at rolled-back sensor.gap rows
-                self._pending_lines = []    # their alert_records rows were rolled back too
+                self._rolled_back()
                 raise
-            lines, self._pending_lines = self._pending_lines, []
+            self.lts.commit(ctx.lts)
             for rec in lines:
                 self._write_alert_line(rec)
         return n
+
+    def _ingest_req(self, events, refused=None):
+        """One decoy batch inside the caller's open transaction (or savepoint), under the lock: every event, then
+        each touched incident / host row written once. Rollups are NOT written (the caller flushes ctx.acc, merged
+        over a group). -> (events counted, alerts.json lines to write after COMMIT, the batch context)."""
+        n = 0
+        state = self.disk.state()
+        low2, stop = state == "low2", state == "stop"
+        self._pending_lines = []
+        ctx = self._ctx = BatchCtx(self.new_acc())
+        try:
+            for i, ev in enumerate(events):
+                if stop or (low2 and not self._low2_keep(ev)):
+                    if refused is not None:
+                        refused.append(i)
+                    continue
+                n += self._one(ev)          # the batch context is self._ctx (tests may wrap _one(ev))
+            self._flush_ctx(ctx, rollups=False, defer=True)
+        finally:
+            self._ctx = None
+        lines, self._pending_lines = self._pending_lines, []
+        return n, lines, ctx
+
+    # ------------------------------------------------------------------ writer-thread store work (RC-63)
+    def flush_last_ts(self, limit=2000):
+        """F3: write the deferred last_ts values, at most `limit` rows in one transaction. -> rows written."""
+        with self.lock:
+            if self.db.in_transaction:
+                return 0
+            items = self.lts.take(limit)
+            if not items:
+                return 0
+            self.db.execute("BEGIN")
+            try:
+                for (kind, key), ts in items:
+                    if kind == "i":
+                        self.db.execute("UPDATE incidents SET last_ts=? WHERE id=? AND last_ts<?", (ts, key, ts))
+                    else:
+                        self.db.execute("UPDATE hosts SET last_ts=? WHERE ip=? AND last_ts<?", (ts, key, ts))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.lts.written(items)
+        return len(items)
+
+    def flush_all_last_ts(self):
+        n = 0
+        while True:
+            k = self.flush_last_ts()
+            n += k
+            if not k:
+                return n
+
+    def maintain(self, mono=None, now=None):
+        """Periodic store work of the ingest writer thread: deferred last_ts every LTS_EVERY s (F3); the hourly
+        pair compaction (F4), a few hours per call, each in its own lock hold."""
+        mono = time.monotonic() if mono is None else mono
+        if mono >= self._maint_next["lts"]:
+            self._maint_next["lts"] = mono + LTS_EVERY
+            self.flush_all_last_ts()
+        if mono >= self._maint_next["compact"]:
+            moved = 0
+            for _ in range(4):
+                with self.lock:
+                    k = rollup.compact_step(self.db, self.ru_state, now)
+                if not k:
+                    break
+                moved += k
+            self._maint_next["compact"] = mono + (1.0 if moved == 4 else 60.0)
+
+    def shutdown(self):
+        """Process end (SIGTERM / SIGINT): commit the waiting decoy batches, then write every deferred last_ts. Later
+        batches are written directly with last_ts (no deferral)."""
+        self.committer.stop()
+        self.lts.on = False
+        try:
+            self.flush_all_last_ts()
+        except sqlite3.Error as e:
+            print(f"[ReD-Pot manager] WARNING: last-seen times of some incidents / hosts were not saved: {e}",
+                  flush=True)
+
+    def _rolled_back(self, rollups=True):
+        """In-memory state after a ROLLBACK (or ROLLBACK TO a request's savepoint, rollups=False)."""
+        self._gap_state = {}            # may point at rolled-back sensor.gap rows
+        self._pending_lines = []        # their alert_records rows were rolled back too
+        if rollups:
+            self.ru_state.reset()       # the rollup delta went with the batch; reload the fold counts
+            self.lts.drop()
+
+    def _lts_write(self, ctx, key, new, stored, defer):
+        """F3: write last_ts in this batch? True when it changed and deferral is off / full or the stored value is
+        LTS_EVERY s or more older; else the value goes to ctx.lts (deferred). A written value clears a deferred one."""
+        if new == stored:
+            return False
+        if defer and self.lts.defer_ok() and stored and new > stored:
+            try:
+                if (parse_ts(new) - parse_ts(stored)).total_seconds() < LTS_EVERY:
+                    ctx.lts[key] = new
+                    return False
+            except (TypeError, ValueError):
+                pass
+        ctx.lts[key] = None
+        return True
+
+    def _flush_ctx(self, ctx, rollups=True, defer=False):
+        """End of a write transaction: each touched incident and host row written once, then the rollups. RC-63 F3
+        (`defer`, ingest only): last_ts / level are in the SET list only when written (an indexed column that is
+        not in the SET list does not move its index entry); a host row whose names / max_level did not change and
+        whose last_ts is deferred is not written at all."""
+        for iid, r in ctx.dirty.items():
+            sets = "title=?, sensors=?, count=?, alerted_level=?"
+            args = [r["title"], json.dumps(r["_sensors"]), r["count"], r["alerted_level"]]
+            if r.get("_db_level", -1) != r["level"]:
+                sets += ", level=?"
+                args.append(r["level"])
+                r["_db_level"] = r["level"]
+            if "_db_last" not in r or self._lts_write(ctx, ("i", iid), r["last_ts"], r["_db_last"], defer):
+                sets += ", last_ts=?"
+                args.append(r["last_ts"])
+                r["_db_last"] = r["last_ts"]
+            self.db.execute(f"UPDATE incidents SET {sets} WHERE id=?", args + [iid])    # sets: fixed column names
+        for src, new in ctx.hdirty.items():
+            h = ctx.host[src]
+            names = json.dumps(h["names"])
+            if new:
+                self.db.execute("INSERT INTO hosts(ip, first_ts, last_ts, max_level, internal, names) VALUES(?,?,?,?,?,?)",
+                                (src, h["first_ts"], h["last_ts"], h["max_level"], h["internal"], names))
+                h["_db"] = (h["last_ts"], h["max_level"], names)
+                continue
+            db_last, db_max, db_names = h.get("_db") or (None, None, None)
+            put_ts = db_last is None or self._lts_write(ctx, ("h", src), h["last_ts"], db_last, defer)
+            if put_ts:
+                self.db.execute("UPDATE hosts SET last_ts=?, max_level=?, names=? WHERE ip=?",
+                                (h["last_ts"], h["max_level"], names, src))
+            elif db_max != h["max_level"] or db_names != names:
+                self.db.execute("UPDATE hosts SET max_level=?, names=? WHERE ip=?", (h["max_level"], names, src))
+            else:
+                continue
+            h["_db"] = (h["last_ts"] if put_ts else db_last, h["max_level"], names)
+        ctx.dirty, ctx.hdirty = {}, {}
+        if rollups:
+            self._ru_flush(ctx.acc)
 
     def _one(self, ev):
         if not isinstance(ev.get("type"), str) or not isinstance(ev.get("data", {}), dict):
@@ -239,8 +508,15 @@ class Engine:
                 return self._sensor_gap(ev)
             if t in ("sensor.service_down", "sensor.service_up"):
                 return self._service_health(ev)
+            if t == "sensor.sampled":         # decoy FloodGate counts: fixed shape, level 0, no source
+                ev["data"] = sampled_data(ev.get("data"))
+                ev["src_ip"] = ev["src_port"] = ev["dst_port"] = None
+                if ev["data"]["type"] in noise.SECRET_TYPES and ev["data"]["suppressed"] > 0:
+                    return self._sampled_secret(ev)     # RC-89: a suppressed bait secret is never silent
             if t != "sensor.heartbeat":
                 self._store(ev, 0, None, 0)
+            if t == "sensor.sampled" and ev["data"].get("l3"):
+                self._sampled_l3(ev)
             return 1
         if t == "conn.flood" and (ev.get("data") or {}).get("reason") in ("global", "threads"):
             return self._saturation(ev)
@@ -258,29 +534,231 @@ class Engine:
         out = [ev] + (self.scorer.escalations(ev) if src else [])
         # re-review R2-L4: a source taken from X-Forwarded-For is a claim, not a TCP peer — never allow-listed
         via_proxy = ev.get("src_via_proxy") is True
+        state = self.disk.state()
         for e in out:
+            if via_proxy:
+                e["src_via_proxy"] = True       # escalations of a claimed source stay claimed (noise / alert level)
             lvl = score(e)
             allow = 1 if src and not via_proxy and self._allowed(src) else 0
+            kind = self.noise.classify(e, lvl, allow) if src else "normal"
+            if kind != "normal":                # public noise: no incident, no host row, no alert; counted
+                if kind == "row":
+                    self._store(e, lvl, None, 0, noise=True)
+                else:
+                    self._count_only(e, lvl, 0, noise=True)
+                continue
+            low = self._low_disk(state, e, lvl, src) if state != "ok" else "store"
+            if low == "drop":                   # low disk, a source over the new-source caps: hourly counts only
+                self._count_only(dict(e, src_ip=None), lvl, allow)      # (no per-source map row either)
+                continue
             inc = None
             if src and not allow and lvl >= 1:
-                inc = self._incident(e, lvl)
-            self._store(e, lvl, inc, allow)
+                inc = self._incident(e, lvl)    # 1.0.1 call shapes (tests wrap them); they use self._ctx
+            if low == "count":                  # low disk: the row is counted, not stored
+                self._count_only(e, lvl, allow)
+            else:
+                self._store(e, lvl, inc, allow)
             if src:
                 self._host(e, lvl)
         return len(out)
 
-    def _store(self, ev, lvl, inc, allow):
+    @staticmethod
+    def _critical(e, lvl):
+        """Honeytoken / bait / decoy-health events and L4+: what a low disk state always takes (RC-58)."""
+        t = e.get("type")
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        return t in noise.HONEY_TYPES or t in noise.HEALTH_TYPES or bool(d.get("honey") or d.get("bait")) or lvl >= 4
+
+    def _low2_keep(self, ev):
+        """low2: process this decoy event? sensor.* (not the gate summaries) and _critical() events."""
+        t = ev.get("type")
+        if not isinstance(t, str) or not isinstance(ev.get("data", {}), dict):
+            return True                         # _one() drops it without a write
+        if t.startswith("sensor."):             # RC-89: a summary of suppressed bait secrets is critical too
+            return t != "sensor.sampled" or (ev.get("data") or {}).get("type") in noise.SECRET_TYPES
+        return self._critical(ev, score(ev))
+
+    @staticmethod
+    def _forgeable_honey(e):
+        """RC-70: a honeytoken event that is not proof of the secret (honeytoken.attempt, or a bait-flagged event of
+        another non-health type) and that its decoy did not mark as received over TCP (transport "tcp": a finished
+        handshake, a real source). Unmarked = a decoy before RC-70: treated as possibly forged."""
+        t = e.get("type")
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        if t in noise.SECRET_TYPES or t in noise.HEALTH_TYPES or d.get("synthetic"):
+            return False
+        if t != "honeytoken.attempt" and not (d.get("honey") or d.get("bait")):
+            return False
+        return d.get("transport") != "tcp"
+
+    def _low_disk(self, state, e, lvl, src):
+        """Low disk (RC-58, security review 1.0.2 M1): -> "store" | "count" (row counted only; incident and host row
+        still updated) | "drop" (counted only: no incident, no host row). See noise.py (module doc).
+        RC-70 (N-M1): a possibly forged honeytoken event of a source without a host row needs the honey new-source
+        budget; in low2 honeytoken.attempt rows are capped per source like L4+ (the source's incident still updates).
+        honeytoken.used / canary.hit / decoy-health events are always stored."""
+        t = e.get("type")
+        if self._critical(e, lvl):
+            if src and self._forgeable_honey(e) and self._host_row(src, self._ctx) is None \
+                    and not self.lowdisk.new_source(e.get("sensor"), t, src, pool="honey"):
+                return "drop"
+            if state == "low2" and lvl >= 4 and t not in noise.UNCAPPED_HONEY and t not in noise.HEALTH_TYPES \
+                    and not self.lowdisk.l4_row(e.get("sensor"), t, src):
+                return "count"
+            return "store"
+        if state == "low2":                     # escalations of a kept event (L3 synthetic): counted only
+            return "drop"
+        if src and self._host_row(src, self._ctx) is None and not self.lowdisk.new_source(e.get("sensor"), t, src):
+            return "drop"
+        if lvl <= 2:
+            return "count"
+        return "store" if self.lowdisk.l3_row(e.get("sensor")) else "count"
+
+    DISK_TEXT = {
+        "low1": "Manager disk almost full: {free} free of {total}; low-level events (L0-L2) are counted, not stored, "
+                "and new sources and L3 rows are sampled per decoy and hour",
+        "low2": "Manager disk full: {free} free of {total}; only L4+, honeytoken and decoy-health reports are stored, "
+                "the rest is kept in each decoy's local undelivered log",
+        "stop": "Manager disk critically full: {free} free of {total}; the manager refuses all decoy events (503) so "
+                "the disk never fills up, decoys keep them in their local undelivered log",
+        "ok": "Manager disk space recovered: {free} free of {total}; events are stored again",
+    }
+
+    def _disk_changed(self, old, new, free, total):
+        """Low-disk state change (noise.Disk): one console line; entering low1/low2/stop opens or raises the L4 manager
+        incident "manager:disk" with an alert record; leaving it adds a note to that incident."""
+        size = (lambda b: f"{b / (1 << 30):.1f} GiB")
+        text = self.DISK_TEXT[new].format(free=size(free), total=size(total))
+        print(f"[ReD-Pot manager] {text}", flush=True)
+        now = iso(datetime.now(timezone.utc))
+        note = f"{now[:19].replace('T', ' ')} UTC: {text}"
+        subj, level = "manager:disk", 4
+        with self.lock:
+            rec = None
+            self.db.execute("BEGIN")
+            try:
+                row = self.db.execute("SELECT * FROM incidents WHERE src_ip IS NULL AND subject=? AND status IN "
+                                      "('open','ack') ORDER BY id DESC LIMIT 1", (subj,)).fetchone()
+                if new == "ok":
+                    if row:
+                        self.db.execute("UPDATE incidents SET last_ts=?, count=count+1, note=? WHERE id=?",
+                                        (max(now, row["last_ts"]), cap_note(row["note"], note), row["id"]))
+                else:
+                    title = text[:300]
+                    if row:
+                        iid = row["id"]
+                        self.db.execute("UPDATE incidents SET last_ts=?, level=MAX(level, ?), title=?, count=count+1, "
+                                        "alerted_level=MAX(alerted_level, ?), note=? WHERE id=?",
+                                        (max(now, row["last_ts"]), level, title, level, cap_note(row["note"], note), iid))
+                    else:
+                        iid = self.db.execute("INSERT INTO incidents(id, src_ip, subject, first_ts, last_ts, level, title, "
+                                              "sensors, count, alerted_level, note) VALUES(?,NULL,?,?,?,?,?,'[]',1,?,?)",
+                                              (store.next_id(self.db, "incidents"), subj, now, now, level, title, level,
+                                               cap_note(None, note))).lastrowid
+                    rec = {"timestamp": now, "product": "ReD-Pot", "company": self.cfg.get("company", {}).get("name"),
+                           "src_ip": None, "level": level,
+                           "alert": {"incident_id": iid, "type": "manager.disk_" + new, "level": level,
+                                     "level_name": LEVEL_NAMES.get(level), "summary": text,
+                                     "free_bytes": free, "total_bytes": total},
+                           "source": {"label": "manager", "internal": True}, "target": {"sensor": None}}
+                    self._record_alert(rec, iid, level)
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            if rec:
+                self._write_alert_line(rec)
+
+    def _count_only(self, ev, lvl, allow, noise=False):
+        """An event counted in the rollups without an events row (noise beyond the sample, low disk)."""
+        ctx = self._ctx
+        acc = ctx.acc if ctx is not None else self.new_acc()
+        acc.add(dict(ev, allowlisted=allow), lvl, False, noise=noise)
+        if ctx is None:
+            with self.lock:
+                self._ru_flush(acc)
+
+    def _sampled_l3(self, ev):
+        """A decoy FloodGate summary of an L3+ type lists the source blocks whose events of that type it counted but
+        did not send (`l3`, <= SAMPLED_L3). Each one opens or extends that source's incident at the type's level (at
+        most 4: a count is never honeytoken proof), titled "... counted, not stored". The summary row itself stays
+        level 0. Skipped: the decoy itself, allow-listed sources, a block that is not an address or IPv6 /64.
+        O(SAMPLED_L3) incident updates per summary; alerts follow the alert levels as usual."""
+        d = ev["data"]
+        t = d.get("type")
+        lvl = min(gate_level(t), 4)
+        if lvl < 3:
+            return
+        for blk, n in d["l3"]:
+            a = ip_obj(blk[:-3] if blk.endswith("/64") else blk)
+            if a is None or (blk.endswith("/64") and a.version != 6):
+                continue
+            src = str(a)
+            if src == ev.get("sensor_ip") or self._allowed(src):
+                continue
+            if self.disk.state() != "ok" and self._host_row(src, self._ctx) is None \
+                    and not self.lowdisk.new_source(ev.get("sensor"), t, src):
+                continue                        # low disk: new sources capped per decoy and hour (RC-58)
+            syn = {"ts": ev["ts"], "sensor": ev.get("sensor"), "role": ev.get("role"), "sensor_ip": ev.get("sensor_ip"),
+                   "src_ip": src, "src_port": None, "dst_port": None, "proto": None, "type": "sensor.sampled",
+                   "session": None, "data": {"type": t, "suppressed": n, "source_block": blk}}
+            self._incident(syn, lvl)
+
+    def _store(self, ev, lvl, inc, allow, ctx=None, noise=False):
         if self.event_log and not str(ev.get("type", "")).startswith("sensor."):
             try:
                 self.event_log.write(dict(ev, level=lvl, incident=inc, allowlisted=bool(allow)))
             except OSError:
                 pass
-        return self.db.execute(
-            "INSERT INTO events(ts,sensor,role,sensor_ip,src_ip,src_port,dst_port,proto,type,session,level,data,incident_id,allowlisted)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (ev.get("ts"), ev.get("sensor"), ev.get("role"), ev.get("sensor_ip"), ev.get("src_ip"), ev.get("src_port"),
+        ctx = ctx or self._ctx
+        # RC-59 L1: never reuse a purged event id; checked once per write transaction (after the first row of the
+        # transaction, MAX(id) is above the mark anyway)
+        if ctx is None or not ctx.id_checked:
+            eid = store.next_id(self.db, "events")
+            if ctx is not None:
+                ctx.id_checked = True
+        else:
+            eid = None
+        cur = self.db.execute(
+            "INSERT INTO events(id,ts,sensor,role,sensor_ip,src_ip,src_port,dst_port,proto,type,session,level,data,"
+            "incident_id,allowlisted) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (eid, ev.get("ts"), ev.get("sensor"), ev.get("role"), ev.get("sensor_ip"), ev.get("src_ip"), ev.get("src_port"),
              ev.get("dst_port"), ev.get("proto"), ev.get("type"), ev.get("session"), lvl,
-             json.dumps(ev.get("data") or {}, ensure_ascii=False), inc, allow))
+             dumps_safe(ev.get("data") or {}, ensure_ascii=False), inc, allow))
+        row = dict(ev, allowlisted=allow)
+        if ctx is not None:
+            ctx.acc.add(row, lvl, True, noise=noise, eid=cur.lastrowid)
+        else:                                   # a write outside a transaction of ours: count it at once
+            acc = self.new_acc()
+            acc.add(row, lvl, True, noise=noise, eid=cur.lastrowid)
+            with self.lock:
+                self._ru_flush(acc)
+        return cur
+
+    # ------------------------------------------------------------------ rollups
+    def new_acc(self):
+        """A rollup accumulator for one write transaction (shares this engine's fold state)."""
+        return rollup.Acc(self.ru_state)
+
+    def _ru_flush(self, acc):
+        """Write `acc` (inside the caller's transaction, just before COMMIT) and advance ce_meta ru_hi to the newest
+        event id it counted, in the same transaction."""
+        acc.flush(self.db)
+        if acc.hi is not None:
+            store.meta_set(self.db, "ru_hi", acc.hi)
+
+    def ru_days(self):
+        """(events, incidents) retention days for the rollups: the retention policy (retention.Policy)."""
+        return self.retention.events, self.retention.incidents
+
+    def ru_cuts(self, now=None):
+        return rollup.cuts_for(time.time() if now is None else now, *self.ru_days())
+
+    def _ru_backfill(self, rows):
+        return rollup.backfill_delta(rows, self.ru_cuts())
+
+    def _ru_apply(self, db, delta):
+        rollup.apply(db, delta, self.ru_state)
 
     def _allowed(self, ip):
         a = ip_obj(ip)
@@ -358,7 +836,7 @@ class Engine:
         bad = sorted(k for k, v in health.items() if isinstance(v, dict) and not v.get("ok", True))
         subj = "sensor:" + sname
         when = ts[:19].replace("T", " ")
-        inc = self.db.execute("SELECT * FROM incidents WHERE subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
+        inc = self.db.execute("SELECT * FROM incidents WHERE src_ip IS NULL AND subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
                               (subj,)).fetchone()
         if not down:
             note = f"{when} UTC: service {svc} ({lst}) is serving again" + (
@@ -381,9 +859,10 @@ class Engine:
                             (max(ts, inc["last_ts"]), level, inc["title"] if keep else title, cap_note(inc["note"], note),
                              level, iid))
         else:
-            iid = self.db.execute("INSERT INTO incidents(src_ip, subject, first_ts, last_ts, level, title, sensors, count, "
-                                  "alerted_level, note) VALUES(NULL,?,?,?,?,?,?,1,?,?)",
-                                  (subj, ts, ts, level, title, json.dumps([sname]), level, cap_note(None, note))).lastrowid
+            iid = self.db.execute("INSERT INTO incidents(id, src_ip, subject, first_ts, last_ts, level, title, sensors, count, "
+                                  "alerted_level, note) VALUES(?,NULL,?,?,?,?,?,?,1,?,?)",
+                                  (store.next_id(self.db, "incidents"), subj, ts, ts, level, title, json.dumps([sname]),
+                                   level, cap_note(None, note))).lastrowid
         self._store(ev, level, iid, 0)
         mono = time.monotonic()
         last = self._svc_alerted.get(sname)
@@ -404,6 +883,55 @@ class Engine:
             self._pending_lines.append(rec)
         return 1
 
+    def _sampled_secret(self, ev):
+        """RC-89 (pentest 1.0.2 P-1): a decoy FloodGate summary says it counted, but did not send, events that prove
+        the bait secret was used (honeytoken.used / canary.hit / auth.success; over UDP from unconfirmed sources,
+        over the per-bait-account cap). Somebody holds the secret even if every listed address is forged, so this
+        raises the decoy incident (subject sensor:<NAME>, no attacker IP: the addresses are unverified) to the
+        type's level (5; auth.success 4) with an alert record + alerts.json line when it is new or its level
+        rises, else at most once per decoy and type per SERVICE_ALERT_WINDOW. One incident update per summary
+        (a decoy sends one per type per minute): a flood cannot make more rows than that."""
+        d = ev["data"] = dict(ev["data"], secret=True)
+        t = d["type"]
+        sname, ts = str(ev.get("sensor"))[:64], ev["ts"]
+        subj, level = "sensor:" + sname, gate_level(t)
+        title = describe(ev)[:300]
+        note = f"{ts[:19].replace('T', ' ')} UTC: {title}"
+        inc = self.db.execute("SELECT * FROM incidents WHERE src_ip IS NULL AND subject=? AND status IN ('open','ack') "
+                              "ORDER BY id DESC LIMIT 1", (subj,)).fetchone()
+        if inc:
+            iid, rise = inc["id"], level > (inc["alerted_level"] or 0)
+            keep = inc["level"] > level
+            self.db.execute("UPDATE incidents SET last_ts=?, level=MAX(level, ?), title=?, count=count+1, note=?, "
+                            "alerted_level=MAX(alerted_level, ?) WHERE id=?",
+                            (max(ts, inc["last_ts"]), level, inc["title"] if keep else title, cap_note(inc["note"], note),
+                             level, iid))
+        else:
+            rise = True
+            iid = self.db.execute("INSERT INTO incidents(id, src_ip, subject, first_ts, last_ts, level, title, sensors, count, "
+                                  "alerted_level, note) VALUES(?,NULL,?,?,?,?,?,?,1,?,?)",
+                                  (store.next_id(self.db, "incidents"), subj, ts, ts, level, title, json.dumps([sname]),
+                                   level, cap_note(None, note))).lastrowid
+        self._store(ev, 0, iid, 0)             # the summary row stays level 0 (counts only), linked to the incident
+        mono, key = time.monotonic(), (sname, "secret:" + t)
+        last = self._svc_alerted.get(key)
+        if rise or last is None or mono - last >= SERVICE_ALERT_WINDOW:
+            if len(self._svc_alerted) >= GAP_STATE_MAX:
+                self._svc_alerted = {k: v for k, v in self._svc_alerted.items() if mono - v < SERVICE_ALERT_WINDOW}
+            self._svc_alerted[key] = mono
+            rec = {"timestamp": ts, "product": "ReD-Pot", "company": self.cfg.get("company", {}).get("name"),
+                   "src_ip": None, "dest_ip": ev.get("sensor_ip"), "level": level,
+                   "alert": {"incident_id": iid, "type": "honeytoken.suppressed", "level": level,
+                             "level_name": LEVEL_NAMES.get(level), "summary": title, "event_type": t,
+                             "suppressed": d.get("suppressed"), "top_sources": d.get("top"),
+                             "sources_verified": False},
+                   "source": {"label": sensor_subject_label(sname), "internal": True},
+                   "target": {"sensor": sname, "role": ev.get("role"), "ip": ev.get("sensor_ip")},
+                   "event": {"type": ev.get("type"), "data": d}}
+            self._record_alert(rec, iid, level)
+            self._pending_lines.append(rec)
+        return 1
+
     def _saturation(self, ev):
         """RC-31 (threat-hunt C1): a decoy-wide cap (thread ceiling / global connection cap) refused a client. That
         client may be innocent, so this is a decoy-health incident (subject sensor:<NAME>, L4, "saturated - possible
@@ -418,7 +946,7 @@ class Engine:
         note = (f"{when} UTC: {d.get('reason')} cap {d.get('limit')} reached on {ev.get('proto')}/{ev.get('dst_port')}, "
                 f"{d.get('refused', 1)} client(s) refused so far (last refused: {str(ev.get('src_ip'))[:45]}); "
                 f"top holders: {top_holders(d)}")
-        inc = self.db.execute("SELECT * FROM incidents WHERE subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
+        inc = self.db.execute("SELECT * FROM incidents WHERE src_ip IS NULL AND subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
                               (subj,)).fetchone()
         if inc:
             iid, rise = inc["id"], level > (inc["alerted_level"] or 0)
@@ -429,9 +957,10 @@ class Engine:
                              level, iid))
         else:
             rise = True
-            iid = self.db.execute("INSERT INTO incidents(src_ip, subject, first_ts, last_ts, level, title, sensors, count, "
-                                  "alerted_level, note) VALUES(NULL,?,?,?,?,?,?,1,?,?)",
-                                  (subj, ts, ts, level, title, json.dumps([sname]), level, cap_note(None, note))).lastrowid
+            iid = self.db.execute("INSERT INTO incidents(id, src_ip, subject, first_ts, last_ts, level, title, sensors, count, "
+                                  "alerted_level, note) VALUES(?,NULL,?,?,?,?,?,?,1,?,?)",
+                                  (store.next_id(self.db, "incidents"), subj, ts, ts, level, title, json.dumps([sname]),
+                                   level, cap_note(None, note))).lastrowid
         self._store(ev, level, iid, 0)
         mono, key = time.monotonic(), (sname, "saturated")
         last = self._svc_alerted.get(key)
@@ -453,29 +982,63 @@ class Engine:
             self._pending_lines.append(rec)
         return 1
 
-    def _incident(self, ev, lvl):
+    def _open_incident(self, src, ctx):
+        """The source's open incident for this batch: read once (one SELECT per source per batch), then kept in
+        ctx.inc and changed in memory."""
+        if src in ctx.inc:
+            return ctx.inc[src]
+        row = self.db.execute("SELECT * FROM incidents WHERE src_ip=? AND status='open' ORDER BY id DESC LIMIT 1",
+                              (src,)).fetchone()
+        d = None
+        if row:
+            d = dict(row)
+            d["_sensors"] = json.loads(d["sensors"] or "[]")   # kept in first-touch order = attack path
+            d["_db_last"], d["_db_level"] = d["last_ts"], d["level"]
+            v = self.lts.get(("i", d["id"]), ctx)              # F3: the exact last_ts when a newer one is deferred
+            if v and (not d["last_ts"] or v > d["last_ts"]):
+                d["last_ts"] = v
+        ctx.inc[src] = d
+        return d
+
+    def _incident(self, ev, lvl, ctx=None):
+        """Open or extend the source's incident (1.0.1 rules). Changes stay in ctx until _flush_ctx: one UPDATE per
+        touched incident per batch. A new incident is INSERTed at once (its id goes into the event rows)."""
+        ctx = ctx or self._ctx
+        if ctx is None:                         # outside an ingest transaction: a one-event batch of our own
+            ctx = BatchCtx(self.new_acc())
+            iid = self._incident(ev, lvl, ctx)
+            self._flush_ctx(ctx)
+            return iid
         src, ts = ev["src_ip"], ev["ts"]
-        row = self.db.execute("SELECT * FROM incidents WHERE src_ip=? AND status='open' ORDER BY id DESC LIMIT 1", (src,)).fetchone()
+        row = self._open_incident(src, ctx)
         if row and (parse_ts(ts) - parse_ts(row["last_ts"])).total_seconds() <= INCIDENT_GAP:
-            sensors = json.loads(row["sensors"] or "[]")   # kept in first-touch order = attack path
+            sensors = row["_sensors"]
             if ev.get("sensor") and ev["sensor"] not in sensors:
                 sensors.append(ev["sensor"])
             title, level = row["title"], row["level"]
             synthetic = (ev.get("data") or {}).get("synthetic")
             if lvl > level or (lvl == level and (synthetic or (lvl >= 4 and ev["type"] == "honeytoken.used"))):
                 title, level = describe(ev), max(lvl, level)
-            self.db.execute("UPDATE incidents SET last_ts=?, level=?, title=?, sensors=?, count=count+1 WHERE id=?",
-                            (max(ts, row["last_ts"]), level, title, json.dumps(sensors), row["id"]))
+            row.update(last_ts=max(ts, row["last_ts"]), level=level, title=title, count=(row["count"] or 0) + 1)
+            ctx.dirty[row["id"]] = row
             iid, prev_alerted = row["id"], row["alerted_level"]
         else:
-            cur = self.db.execute("INSERT INTO incidents(src_ip, first_ts, last_ts, level, title, sensors, count) VALUES(?,?,?,?,?,?,1)",
-                                  (src, ts, ts, lvl, describe(ev), json.dumps([ev.get("sensor")])))
+            title, first = describe(ev), [ev.get("sensor")]
+            cur = self.db.execute("INSERT INTO incidents(id, src_ip, first_ts, last_ts, level, title, sensors, count) "
+                                  "VALUES(?,?,?,?,?,?,?,1)",
+                                  (store.next_id(self.db, "incidents"), src, ts, ts, lvl, title, json.dumps(first)))
             iid, level, prev_alerted = cur.lastrowid, lvl, 0
+            row = ctx.inc[src] = {"id": iid, "src_ip": src, "first_ts": ts, "last_ts": ts, "level": lvl, "title": title,
+                                  "status": "open", "sensors": None, "_sensors": first, "count": 1, "alerted_level": 0,
+                                  "note": None, "subject": None, "_db_last": ts, "_db_level": lvl}
         min_level = self.cfg.get("alerts", {}).get("min_level", 3)
-        if level >= min_level and level > prev_alerted:
-            self.db.execute("UPDATE incidents SET alerted_level=? WHERE id=?", (level, iid))
-            host = self.host_label(src)
-            self._log_alert(iid, level, ev, host)
+        if self.noise.public_event(ev):         # D-232 Q3a: public sources on internet-facing decoys
+            min_level = max(min_level, self.noise.public_min_level())
+        if level >= min_level and level > (prev_alerted or 0):
+            row["alerted_level"] = level
+            ctx.dirty[iid] = row
+            host = self.host_label(src, ctx=ctx)
+            self._log_alert(iid, level, ev, host, inc=row)
         return iid
 
     def _warn_skew(self, sensor, skew):
@@ -489,25 +1052,27 @@ class Engine:
               "its events are stored with manager time (original kept as data.sensor_ts). Check NTP on that host.",
               flush=True)
 
-    def purge(self, days):
-        """Delete events and alert records older than `days` (incidents/hosts keep their summary).
-        alerts.json keeps its own history (rotation)."""
-        cut = iso(datetime.now(timezone.utc) - timedelta(days=days))
-        with self.lock:
-            n = self.db.execute("DELETE FROM events WHERE ts < ?", (cut,)).rowcount
-            n += self.db.execute("DELETE FROM alert_records WHERE ts < ?", (cut,)).rowcount
-        return n
-
     def _retention(self):
-        days = int(self.cfg.get("console", {}).get("retention_days", 90))
+        """Retention thread (retention.py): first run PURGE_DELAY s after start (past the update health check and
+        the first UI load), then every NORMAL_EVERY, or BACKLOG_EVERY while old rows are still left."""
+        time.sleep(store.PURGE_DELAY)
+        last_err = None
         while True:
             try:
-                if self.purge(days):
-                    with self.lock:
-                        self.db.execute("PRAGMA incremental_vacuum")
-            except Exception:
-                pass
-            time.sleep(6 * 3600)
+                r = retention.purge_step(self, time.time())
+            except Exception as e:                  # noqa: BLE001  (the thread must survive; one line per run)
+                r = {"backlog": False}
+                msg = f"{type(e).__name__}: {str(e)[:200]}"
+                if msg != last_err:
+                    print(f"[ReD-Pot manager] WARNING: retention purge failed: {msg}", flush=True)
+                last_err = msg
+            time.sleep(retention.BACKLOG_EVERY if r.get("backlog") else retention.NORMAL_EVERY)
+
+    def purge_state(self):
+        """{backlog, paused, last_run} of the retention purge (ce_meta), for the summary."""
+        st = retention.load_state(self.db)
+        return {"backlog": bool(st.get("backlog")), "paused": bool(st.get("paused")),
+                "last_run": st.get("last_run") if isinstance(st.get("last_run"), str) else None}
 
     def _watch_sensors(self, every=30, grace=120):
         """A decoy that stops reporting is suspicious (someone may be disabling it) → alert once,
@@ -569,15 +1134,27 @@ class Engine:
         level = 4 if type_ == "sensor.offline" else 1
         label = sensor_subject_label(s["name"])
         with self.lock:
-            iid = self._sensor_incident(s, ev, level)
-            self._store(ev, level, iid, 0)
-            rec = {"timestamp": ev["ts"], "product": "ReD-Pot", "company": self.cfg.get("company", {}).get("name"),
-                   "src_ip": None, "dest_ip": s.get("ip"), "level": level,
-                   "alert": {"incident_id": iid, "type": type_, "level": level,
-                             "level_name": LEVEL_NAMES.get(level), "summary": summary},
-                   "source": {"label": label, "internal": True},
-                   "target": {"sensor": s["name"], "role": s.get("role"), "ip": s.get("ip")}}
-            self._record_alert(rec, iid, level)       # autocommit here (not inside an ingest transaction)
+            # one transaction (incident, event row, its rollup counts, alert record), like an ingest batch
+            ctx = self._ctx = BatchCtx(self.new_acc())
+            self.db.execute("BEGIN")
+            try:
+                iid = self._sensor_incident(s, ev, level)
+                self._store(ev, level, iid, 0)
+                rec = {"timestamp": ev["ts"], "product": "ReD-Pot", "company": self.cfg.get("company", {}).get("name"),
+                       "src_ip": None, "dest_ip": s.get("ip"), "level": level,
+                       "alert": {"incident_id": iid, "type": type_, "level": level,
+                                 "level_name": LEVEL_NAMES.get(level), "summary": summary},
+                       "source": {"label": label, "internal": True},
+                       "target": {"sensor": s["name"], "role": s.get("role"), "ip": s.get("ip")}}
+                self._record_alert(rec, iid, level)
+                self._flush_ctx(ctx)
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                self.ru_state.reset()
+                raise
+            finally:
+                self._ctx = None
             self._write_alert_line(rec)
 
     def _sensor_incident(self, s, ev, level):
@@ -586,7 +1163,7 @@ class Engine:
         open: someone may have stopped the decoy on purpose — the analyst decides."""
         subj = "sensor:" + s["name"]
         ts = ev["ts"]
-        row = self.db.execute("SELECT * FROM incidents WHERE subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
+        row = self.db.execute("SELECT * FROM incidents WHERE src_ip IS NULL AND subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
                               (subj,)).fetchone()
         if ev["type"] == "sensor.online":
             if not row:
@@ -600,8 +1177,9 @@ class Engine:
             self.db.execute("UPDATE incidents SET last_ts=?, level=MAX(level, ?), title=?, count=count+1, "
                             "alerted_level=MAX(alerted_level, ?) WHERE id=?", (max(ts, row["last_ts"]), level, title, level, row["id"]))
             return row["id"]
-        cur = self.db.execute("INSERT INTO incidents(src_ip, subject, first_ts, last_ts, level, title, sensors, count, alerted_level) "
-                              "VALUES(NULL,?,?,?,?,?,?,1,?)", (subj, ts, ts, level, title, json.dumps([s["name"]]), level))
+        cur = self.db.execute("INSERT INTO incidents(id, src_ip, subject, first_ts, last_ts, level, title, sensors, count, alerted_level) "
+                              "VALUES(?,NULL,?,?,?,?,?,?,1,?)", (store.next_id(self.db, "incidents"), subj, ts, ts, level,
+                                                                  title, json.dumps([s["name"]]), level))
         return cur.lastrowid
 
     def _sensor_gap(self, ev):
@@ -648,16 +1226,17 @@ class Engine:
         d["summary"] = self._gap_summary(name, n, first, last, 1)
         note = f"{ts[:19].replace('T', ' ')} UTC: {d['summary']}"
         subj = "sensor:" + name
-        row = self.db.execute("SELECT * FROM incidents WHERE subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
+        row = self.db.execute("SELECT * FROM incidents WHERE src_ip IS NULL AND subject=? AND status IN ('open','ack') ORDER BY id DESC LIMIT 1",
                               (subj,)).fetchone()
         if row:
             iid = row["id"]
             self.db.execute("UPDATE incidents SET last_ts=?, count=count+1, note=? WHERE id=?",
                             (max(ts, row["last_ts"]), cap_note(row["note"], note), iid))
         else:
-            iid = self.db.execute("INSERT INTO incidents(src_ip, subject, first_ts, last_ts, level, title, sensors, count, note) "
-                                  "VALUES(NULL,?,?,?,1,?,?,1,?)", (subj, ts, ts, f"Decoy {name}: events not delivered "
-                                  "(manager unreachable)", json.dumps([name]), cap_note(None, note))).lastrowid
+            iid = self.db.execute("INSERT INTO incidents(id, src_ip, subject, first_ts, last_ts, level, title, sensors, count, note) "
+                                  "VALUES(?,NULL,?,?,?,1,?,?,1,?)", (store.next_id(self.db, "incidents"), subj, ts, ts,
+                                  f"Decoy {name}: events not delivered (manager unreachable)", json.dumps([name]),
+                                  cap_note(None, note))).lastrowid
         eid = self._store(ev, 1, iid, 0).lastrowid
         if name not in self._gap_state and len(self._gap_state) >= GAP_STATE_MAX:
             self._gap_state = {k: v for k, v in self._gap_state.items() if mono - v[0] < GAP_WINDOW}
@@ -675,8 +1254,9 @@ class Engine:
 
     def _record_alert(self, rec, iid, level):
         """alert_records row = the same JSON as the alerts.json line. Written whether or not alerts.json is on."""
-        self.db.execute("INSERT INTO alert_records(ts, incident_id, level, record) VALUES(?,?,?,?)",
-                        (rec["timestamp"], iid, level, json.dumps(rec, ensure_ascii=False)))
+        self.db.execute("INSERT INTO alert_records(id, ts, incident_id, level, record) VALUES(?,?,?,?,?)",
+                        (store.next_id(self.db, "alert_records"), rec["timestamp"], iid, level,
+                         dumps_safe(rec, ensure_ascii=False)))
 
     def _write_alert_line(self, rec):
         if self.alert_log:
@@ -685,12 +1265,16 @@ class Engine:
             except OSError:
                 pass
 
-    def _log_alert(self, iid, level, ev, host):
+    def _log_alert(self, iid, level, ev, host, inc=None):
         """One alert: a row in alert_records now (same transaction as the incident) and one line in alerts.json
         (JSON Lines, rotated + gzipped) after the ingest transaction commits."""
         src = ev.get("src_ip")
         internal = self.is_internal(src)
-        inc = self.db.execute("SELECT title, sensors, count, first_ts FROM incidents WHERE id=?", (iid,)).fetchone()
+        if inc is not None:                     # the batch's in-memory incident (not written until _flush_ctx)
+            inc = {"title": inc["title"], "sensors": json.dumps(inc["_sensors"]), "count": inc["count"],
+                   "first_ts": inc["first_ts"]}
+        else:
+            inc = self.db.execute("SELECT title, sensors, count, first_ts FROM incidents WHERE id=?", (iid,)).fetchone()
         dst = ev.get("sensor_ip")
         where = f"{ev.get('sensor')} ({dst}:{ev.get('dst_port')})" if dst and ev.get("dst_port") else (
             f"{ev.get('sensor')} ({dst})" if dst else str(ev.get("sensor")))
@@ -713,10 +1297,17 @@ class Engine:
         self._record_alert(rec, iid, level)
         self._pending_lines.append(rec)
 
-    def _host(self, ev, lvl):
+    def _host(self, ev, lvl, ctx=None):
+        """Host row of the source: read once per batch (ctx.host), merged in memory, written once by _flush_ctx."""
+        ctx = ctx or self._ctx
+        if ctx is None:                         # outside an ingest transaction: a one-event batch of our own
+            ctx = BatchCtx(self.new_acc())
+            self._host(ev, lvl, ctx)
+            self._flush_ctx(ctx)
+            return
         src, ts = ev["src_ip"], ev["ts"]
-        row = self.db.execute("SELECT * FROM hosts WHERE ip=?", (src,)).fetchone()
-        names = json.loads(row["names"]) if row else {}
+        row = self._host_row(src, ctx)
+        names = row["names"] if row else {}
         d = ev.get("data") or {}
         def add(k, v):
             if v:
@@ -749,12 +1340,14 @@ class Engine:
         if ev["type"] in ("http.request", "http.scanner", "http.notfound") and d.get("ua"):
             add("client", d["ua"][:80])
         if row:
-            self.db.execute("UPDATE hosts SET last_ts=?, max_level=MAX(max_level, ?), names=? WHERE ip=?",
-                            (max(ts, row["last_ts"]), lvl, json.dumps(names), src))
+            row.update(last_ts=max(ts, row["last_ts"]), max_level=max(row["max_level"] or 0, lvl))
+            ctx.hdirty.setdefault(src, False)
         else:
-            self.db.execute("INSERT INTO hosts(ip, first_ts, last_ts, max_level, internal, names) VALUES(?,?,?,?,?,?)",
-                            (src, ts, ts, lvl, 1 if self.is_internal(src) else 0, json.dumps(names)))
-            if self.is_internal(src):
+            internal = 1 if self.is_internal(src) else 0
+            ctx.host[src] = {"ip": src, "first_ts": ts, "last_ts": ts, "max_level": lvl, "internal": internal,
+                             "names": names, "rdns": None}
+            ctx.hdirty[src] = True
+            if internal:
                 self._rdns(src)   # never reverse-resolve public attacker IPs: their DNS server would see us
 
     def _rdns(self, ip):
@@ -773,11 +1366,33 @@ class Engine:
                     self.db.execute("UPDATE hosts SET rdns=? WHERE ip=?", (name, ip))
         threading.Thread(target=work, daemon=True).start()
 
-    def host_label(self, ip):
-        row = self.db.execute("SELECT * FROM hosts WHERE ip=?", (ip,)).fetchone()
-        if not row:
-            return ip
-        n = json.loads(row["names"] or "{}")
+    def _host_row(self, src, ctx):
+        """The source's host row for this batch (names parsed): read once per batch, then kept in ctx.host."""
+        if src in ctx.host:
+            return ctx.host[src]
+        r = self.db.execute("SELECT * FROM hosts WHERE ip=?", (src,)).fetchone()
+        row = ctx.host[src] = dict(r, names=json.loads(r["names"] or "{}")) if r else None
+        if row is not None:
+            row["_db"] = (row["last_ts"], row["max_level"], r["names"] or "{}")
+            v = self.lts.get(("h", src), ctx)                  # F3: the exact last_ts when a newer one is deferred
+            if v and (not row["last_ts"] or v > row["last_ts"]):
+                row["last_ts"] = v
+        return row
+
+    def host_label(self, ip, row=None, ctx=None):
+        """`row`: the hosts row of `ip` when the caller already has it (pages: no second read). `ctx`: inside an
+        ingest batch, the row as this batch has changed it so far."""
+        if ctx is not None:
+            row = self._host_row(ip, ctx)
+            if not row:
+                return ip
+            n = row["names"]
+        else:
+            if row is None:             # row=False: the caller knows there is none (host_labels)
+                row = self.db.execute("SELECT * FROM hosts WHERE ip=?", (ip,)).fetchone()
+            if not row:
+                return ip
+            n = json.loads(row["names"] or "{}")
         parts = [ip]
         if n.get("workstation"):
             parts.append(n["workstation"][-1])
@@ -792,17 +1407,61 @@ class Engine:
             parts.append(f"({who})")
         return " ".join(parts)
 
+    LABEL_CHUNK = 500       # hosts rows per IN (...) read of host_labels
+
+    def host_labels(self, ips):
+        """{ip: host_label(ip)} for many sources: the hosts rows read in chunks of LABEL_CHUNK (RC-64: the network
+        map did one SELECT per host, ~20k on a busy 24 h map)."""
+        ips = list(dict.fromkeys(ips))
+        rows = {}
+        for i in range(0, len(ips), self.LABEL_CHUNK):
+            part = ips[i:i + self.LABEL_CHUNK]
+            for r in self.db.execute(f"SELECT * FROM hosts WHERE ip IN ({','.join('?' * len(part))})", part):
+                rows[r["ip"]] = r
+        return {ip: self.host_label(ip, row=rows.get(ip, False)) for ip in ips}
+
     # ------------------------------------------------------------------ queries
     def _since(self, hours):
         return iso(datetime.now(timezone.utc) - timedelta(hours=hours))
 
+    SUMMARY_RAW_HOURS = 1   # ranges up to this count raw rows (ev_ts, index only); longer ones the hourly rollup
+
     def summary(self, hours=24):
+        """Dashboard counters: summary_counts(hours) (the range) + summary_live() (decoy state, noise)."""
+        d = self.summary_counts(hours)
+        d.update(self.summary_live())
+        return d
+
+    INC_LEVELS_SQL = ("SELECT level, COUNT(*) FROM incidents INDEXED BY inc_lvl WHERE level IN (0,1,2,3,4,5) AND "
+                      "last_ts>=? GROUP BY level")
+    INC_ATTACKERS_SQL = ("SELECT COUNT(DISTINCT src_ip) FROM incidents INDEXED BY inc_lvl WHERE level IN (3,4,5) AND "
+                         "last_ts>=?")
+
+    def _inc_levels(self, since):
+        """{level: incidents active since `since`} and the distinct sources of the L3+ ones. On inc_lvl(level,
+        last_ts, id, src_ip): one index range per level, covering (RC-64: no table row per incident). Without it
+        (deferred build): the 1.0.1 statements."""
+        if store.has_index(self.db, "inc_lvl"):
+            lv = {r[0]: r[1] for r in self.db.execute(self.INC_LEVELS_SQL, (since,))}
+            return lv, self.db.execute(self.INC_ATTACKERS_SQL, (since,)).fetchone()[0]
+        lv = {r[0]: r[1] for r in self.db.execute(
+            "SELECT level, COUNT(*) FROM incidents WHERE last_ts>=? GROUP BY level", (since,))}
+        return lv, self.db.execute("SELECT COUNT(DISTINCT src_ip) FROM incidents WHERE level>=3 AND last_ts>=?",
+                                   (since,)).fetchone()[0]
+
+    def summary_counts(self, hours=24):
+        """Range counters. Events: hourly rollup buckets overlapping the range (every received event, also the
+        counted-only ones), or for ranges <= SUMMARY_RAW_HOURS the stored rows on the ts index. Attackers: distinct
+        sources of L3+ incidents active in the range. Baits: bait_use. No read of the events table for ranges
+        above SUMMARY_RAW_HOURS. The API keeps it summary_ttl(hours) s."""
         s = self._since(hours)
         q = lambda sql, *a: self.db.execute(sql, a).fetchone()[0]
-        lv = {r[0]: r[1] for r in self.db.execute(
-            "SELECT level, COUNT(*) FROM incidents WHERE last_ts>=? GROUP BY level", (s,))}
-        sensors = self.sensors()
+        lv, attackers = self._inc_levels(s)
         used = self.tokens_used(s)
+        if hours <= self.SUMMARY_RAW_HOURS:
+            n_events = q("SELECT COUNT(*) FROM events WHERE ts>=?", s)
+        else:
+            n_events = rollup.counts(self.db, rollup.epoch(s))["events"]
         return {
             "hours": hours,
             "real_incidents": sum(v for k, v in lv.items() if k >= 3),
@@ -811,12 +1470,21 @@ class Engine:
             "honeytokens_used": sorted(used),
             "honeytoken_incidents": lv.get(5, 0),
             "touches": sum(v for k, v in lv.items() if k < 3),
-            "attackers": q("SELECT COUNT(DISTINCT src_ip) FROM events WHERE ts>=? AND level>=3 AND allowlisted=0", s),
-            "events": q("SELECT COUNT(*) FROM events WHERE ts>=?", s),
+            "attackers": attackers,
+            "events": n_events,
+            "by_level": {LEVEL_NAMES[k]: v for k, v in sorted(lv.items())},
+        }
+
+    def summary_live(self):
+        """Decoy state, rollup rebuild and 24 h noise of /api/summary: always MEMO_TTL fresh (offline banner)."""
+        sensors = self.sensors()
+        rb = rollup.rebuilding(self.db)
+        return {
             "sensors_total": len(sensors), "sensors_online": sum(1 for x in sensors if x["online"]),
             "sensors_offline": [{"name": x["name"], "last_seen": x.get("last_seen"), "remote": x.get("remote")}
                                 for x in sensors if not x["online"] and x.get("last_seen")],
-            "by_level": {LEVEL_NAMES[k]: v for k, v in sorted(lv.items())},
+            "rebuilding": {"rollups_from": rb["from_ts"]} if rb else None,
+            "noise": self.noise_24h(),
         }
 
     def sensors(self):
@@ -846,7 +1514,18 @@ class Engine:
             d["services_down"] = sorted(k for k, v in d["health"].items() if isinstance(v, dict) and not v.get("ok", True))
             d["online"] = bool(d["last_seen"]) and (now - parse_ts(d["last_seen"])).total_seconds() < 120
             out.append(d)
+        nz = rollup.noise_by_sensor(self.db, int(time.time()) - 24 * 3600)
+        for d in out:                           # public noise and decoy flood-gate counts of the last 24 h
+            c = nz.get(d["name"]) or {}
+            d["noise_24h"] = {"received": c.get("received", 0), "stored": c.get("stored", 0)}
+            d["suppressed_24h"] = c.get("suppressed", 0)
         return out
+
+    def noise_24h(self):
+        """Public noise of the last 24 h (hourly buckets): {received_24h, stored_24h}."""
+        nz = rollup.noise_by_sensor(self.db, int(time.time()) - 24 * 3600)
+        return {"received_24h": sum(c["received"] for c in nz.values()),
+                "stored_24h": sum(c["stored"] for c in nz.values())}
 
     def incidents(self, hours=24 * 7, min_level=1, status=None, limit=300):
         sql = "SELECT * FROM incidents WHERE last_ts>=? AND level>=?"
@@ -861,26 +1540,42 @@ class Engine:
             res.append(self._inc_row(r))
         return res
 
-    def _inc_row(self, r):
+    def _inc_row(self, r, labels=None):
+        """`labels`: per-page cache source -> host label (host_label once per distinct source of a page)."""
         d = dict(r)
         d["sensors"] = json.loads(d["sensors"] or "[]")
         if d.get("subject", "") and str(d["subject"]).startswith("sensor:"):
             d["kind"], d["host"], d["internal"] = "sensor", sensor_subject_label(d["subject"][7:]), True
+        elif d.get("subject", "") and str(d["subject"]).startswith("manager:"):
+            d["kind"], d["host"], d["internal"] = "sensor", "manager", True     # manager health (low disk, retention pause)
         else:
-            d["kind"], d["host"], d["internal"] = "attack", self.host_label(d["src_ip"]), self.is_internal(d["src_ip"])
+            ip = d["src_ip"]
+            if labels is None:
+                label = self.host_label(ip)
+            else:
+                if ip not in labels:
+                    labels[ip] = self.host_label(ip)
+                label = labels[ip]
+            d["kind"], d["host"], d["internal"] = "attack", label, self.is_internal(ip)
         return d
 
+    DRAWER_HOURS = 2160         # the drawers' "More events" pages use the same window (UI)
+
     def incident(self, iid):
+        """Incident drawer: the incident + its newest events (one page of 500, ev_inc) + `next` for more."""
         r = self.db.execute("SELECT * FROM incidents WHERE id=?", (iid,)).fetchone()
         if not r:
             return None
         d = self._inc_row(r)
-        d["events"] = self.events(incident=iid, limit=2000, asc=True)
+        p = self.events_page(EvFilter(hours=self.DRAWER_HOURS, min_level=0, incident=iid), None, 500)
+        d["events"], d["next"], d["events_partial"] = p.rows, p.next, p.partial
         return d
 
     def set_status(self, iid, status, note=None):
         with self.lock:
-            self.db.execute("UPDATE incidents SET status=?, note=COALESCE(?, note) WHERE id=?", (status, note, iid))
+            # touched: an analyst looked at it, so a low-level incident keeps the incident retention
+            self.db.execute("UPDATE incidents SET status=?, note=COALESCE(?, note), touched=1 WHERE id=?",
+                            (status, note, iid))
 
     def events(self, incident=None, src=None, hours=24, min_level=0, limit=500, asc=False, before_id=None):
         # decoy lifecycle noise stays out; offline/online (tamper watchdog) and gap notes are shown, keyed to their incident
@@ -899,7 +1594,7 @@ class Engine:
         res = []
         for r in self.db.execute(sql, a):
             d = dict(r)
-            d["data"] = json.loads(d["data"] or "{}")
+            d["data"] = _stored_data(d["data"])
             if d["type"] in ("sensor.offline", "sensor.online", "sensor.gap"):
                 d["desc"] = str(d["data"].get("summary") or describe(d))
                 d["source"] = sensor_subject_label(d["sensor"])
@@ -924,56 +1619,76 @@ class Engine:
             return None
         d = dict(r)
         d["names"] = json.loads(d["names"] or "{}")
-        d["label"] = self.host_label(ip)
-        d["events"] = self.events(src=ip, hours=24 * 30, limit=1000, asc=True)
+        d["label"] = self.host_label(ip, row=r)
+        p = self.events_page(EvFilter(hours=self.DRAWER_HOURS, min_level=0, src=ip), None, 200)   # newest 200
+        d["events"], d["next"], d["events_partial"] = p.rows, p.next, p.partial
         d["path"] = self.attack_path(ip)
         d["geo"] = None if d["internal"] else self.geo.lookup(ip)
         return d
 
     def attack_path(self, ip, hours=24 * 30):
         """Ordered list of (sensor, first_ts, max_level, services) = the path this host walked."""
-        rows = self.db.execute(
-            "SELECT sensor, MIN(ts) first, MAX(level) lvl, GROUP_CONCAT(DISTINCT proto) protos FROM events "
-            "WHERE src_ip=? AND ts>=? AND sensor IS NOT NULL GROUP BY sensor ORDER BY first", (ip, self._since(hours))).fetchall()
-        return [dict(r) for r in rows]
+        now = time.time()
+        return rollup.path(self.db, ip, int(now - hours * 3600), now)
+
+    STAT_TTL = 30.0
+
+    def storage(self):
+        """Database file size (main file + WAL) and free / total space of its file system; memoised STAT_TTL s.
+        {} for an in-memory database."""
+        def calc():
+            path = str(self.db_path or "")
+            if not path or path == ":memory:" or path.startswith("file:"):
+                return {}
+            size = 0
+            for suffix in ("", "-wal"):
+                try:
+                    size += os.stat(path + suffix).st_size
+                except OSError:
+                    pass
+            out = {"db": {"size_bytes": size}}
+            try:
+                v = os.statvfs(os.path.dirname(os.path.abspath(path)))
+                out["disk"] = {"free_bytes": v.f_bavail * v.f_frsize, "total_bytes": v.f_blocks * v.f_frsize}
+            except OSError:
+                pass
+            return out
+        return self.memo(("storage",), calc, ttl=self.STAT_TTL)
 
     MEMO_TTL = 5.0      # s: the dashboard / wall refresh interval
-    MEMO_MAX = 64       # cached results at most (final review R3-L3)
+    MEMO_MAX = memo.MAX                 # cached results at most (final review R3-L3)
+    MEMO_VALUE_MAX = memo.VALUE_MAX     # bytes: a bigger result is served but not kept
+    MAP_WAIT = 2.0      # s a world-map memo miss of a long range waits for the background job before "pending"
+
+    @staticmethod
+    def map_ttl(hours):
+        """Memo TTL of a map answer: 5 s up to 24 h, 60 s up to 7 d, 300 s for longer ranges (the rollup buckets of
+        long ranges change slowly)."""
+        return 5.0 if hours <= 24 else (60.0 if hours <= 24 * 7 else 300.0)
+
+    @staticmethod
+    def map_stale(hours):
+        """RC-64 / D-258: how old a 7 d / 30 d world map may get while the background worker recomputes it (s since
+        it was computed; 0 = no stale answers, the request computes). 30 d and longer: <= 15 min, shown 'as of'."""
+        return 0.0 if hours <= 24 else (300.0 if hours <= 24 * 7 else 900.0)
+
+    @staticmethod
+    def summary_ttl(hours):
+        """Memo TTL of the range counters of /api/summary: 5 s up to 24 h, 60 s for longer ranges. The decoy
+        state (summary_live) is always kept MEMO_TTL."""
+        return 5.0 if hours <= 24 else 60.0
 
     def memo(self, key, fn, ttl=None):
-        """B7 follow-up (client: /api/graph 24 h): the network-map and world-map aggregates read the whole time range
-        (a 24 h GROUP BY, ~0.7 s on the client's 353k events/day) and every open browser / wall screen asks for them
-        every 5 s; slow calls piled up. For the HTTP API only: identical requests in flight share ONE computation
-        (single flight) and a result is reused for up to MEMO_TTL s. Callers get a shallow copy (the API may replace
-        top-level keys, e.g. the kiosk view). Engine methods themselves are never cached."""
-        ttl = self.MEMO_TTL if ttl is None else ttl
-        with self._memo_lock:
-            hit = self._memo.get(key)
-            if hit and hit[0] > time.monotonic():
-                return dict(hit[1])
-            ent = self._flight.get(key)
-            if ent is None:
-                ent = self._flight[key] = [threading.Lock(), 0]
-            ent[1] += 1                            # final review R3-L3: refcounted, removed when nobody waits
-        try:
-            with ent[0]:
-                with self._memo_lock:
-                    hit = self._memo.get(key)
-                    if hit and hit[0] > time.monotonic():
-                        return dict(hit[1])
-                v = fn()
-                with self._memo_lock:
-                    now = time.monotonic()
-                    self._memo = {k: x for k, x in self._memo.items() if x[0] > now}
-                    self._memo[key] = (now + ttl, v)
-                    while len(self._memo) > self.MEMO_MAX:           # cap: drop the entry that expires first
-                        del self._memo[min(self._memo, key=lambda k: self._memo[k][0])]
-            return dict(v)
-        finally:
-            with self._memo_lock:
-                ent[1] -= 1
-                if ent[1] == 0 and self._flight.get(key) is ent:
-                    del self._flight[key]
+        """API result cache (memo.py): single flight, reused for `ttl` s (default MEMO_TTL). A fresh copy."""
+        return self.memos.get(key, fn, ttl)
+
+    @property
+    def _memo(self):                    # the kept results (tests, diagnostics)
+        return self.memos.entries
+
+    @property
+    def _flight(self):
+        return self.memos.flight
 
     GRAPH_MAX_GROUPS = 20000    # (source, decoy) pairs kept per network-map request (final review R4-L1)
 
@@ -993,36 +1708,36 @@ class Engine:
         return list(dict.fromkeys(pats))
 
     def _graph_edges(self, since, min_level, scope="all"):
-        """Host→decoy aggregates of the range (P-1, 1.0.1): one SQL GROUP BY, the shape of the 1.0.0 hotfix, which
-        is several times faster than aggregating in Python (QA vm1: 2.96 s → hotfix-like timings). Its sort spills to
-        SQLITE_TMPDIR on the data volume (B8), never the 16 MB /tmp tmpfs. Bounded (R4-L1): at most GRAPH_MAX_GROUPS
-        pairs, the newest first (ORDER BY last DESC LIMIT), `truncated` when more exist; scope=internal is pre-filtered
-        in SQL (_internal_globs) and decided exactly by is_internal() on the groups. Returns (rows, truncated)."""
-        where, args = "", [since]
+        """Host→decoy pairs of the range from the pair rollups (hourly up to 48 h, else daily), bounded: at most
+        GRAPH_MAX_GROUPS pairs, highest level first then newest, `truncated` when more exist. scope=internal is
+        pre-filtered in SQL (_internal_globs) and decided exactly by is_internal(). Returns (rows, truncated,
+        folded) where folded = pairs merged by the per-hour fold cap (rollup.folded)."""
         globs = self._internal_globs() if scope == "internal" else None
-        if globs:
-            where = " AND (" + " OR ".join("src_ip GLOB ?" for _ in globs) + ")"
-            args += globs
-        rows = self.db.execute(
-            "SELECT src_ip, sensor, MAX(level) lvl, COUNT(*) n, GROUP_CONCAT(DISTINCT proto) protos, MIN(ts) first, "
-            "MAX(ts) last FROM events WHERE ts>=? AND src_ip IS NOT NULL AND sensor IS NOT NULL AND allowlisted=0"
-            + where + " GROUP BY src_ip, sensor HAVING lvl>=? ORDER BY last DESC LIMIT ?",
-            args + [min_level, self.GRAPH_MAX_GROUPS + 1]).fetchall()
-        truncated = len(rows) > self.GRAPH_MAX_GROUPS
-        rows = rows[:self.GRAPH_MAX_GROUPS]
+        rows, truncated, fold = rollup.pairs(self.db, rollup.epoch(since), time.time(), min_level, globs,
+                                             self.GRAPH_MAX_GROUPS)
         if scope == "internal":
             rows = [r for r in rows if self.is_internal(r["src_ip"])]
-        return rows, truncated
+        return rows, truncated, fold
+
+    GRAPH_EXT_HOSTS = 300       # RC-64 / D-258: public sources drawn one by one on scope=all; the rest collapsed
+    COLLAPSED_ID = "h:*internet"
 
     def graph(self, hours=24, min_level=1, scope="internal"):
-        """Nodes: subnets, hosts, sensors (+ Internet cluster). Edges: host→sensor (max level, count, protos)."""
+        """Nodes: subnets, hosts, sensors (+ Internet cluster). Edges: host→sensor (max level, count, protos).
+
+        scope=all (RC-64 / D-258): at most GRAPH_EXT_HOSTS public sources are drawn one by one (highest level first,
+        then newest: the order of the pairs); every further public source is folded into ONE host node COLLAPSED_ID
+        (`collapsed` = how many) with one edge per decoy (max level, summed count, protos, first / last). The answer
+        stays far below the memo cap (a busy 24 h L1 map was ~5.7 MB and never cached) and labels are read for the
+        drawn hosts only, in chunks (host_labels). Internal sources are never collapsed. The answer's `collapsed` /
+        `collapsed_events` tell the UI."""
         s = self._since(hours)
         nodes, edges = [], []
         for x in self.sensors():
             nodes.append({"id": "s:" + x["name"], "kind": "sensor", "label": x["name"], "ip": x["ip"], "role": x["role"],
                           "title": x.get("title") or x["role"], "online": x["online"]})
-        rows, truncated = self._graph_edges(s, min_level, scope)
-        hosts, subnets = {}, {}
+        rows, truncated, fold = self._graph_edges(s, min_level, scope)
+        hosts, subnets, n_ext, coll, cedges, pairs = {}, {}, 0, set(), {}, []
         known = {n["id"] for n in nodes}
         for r in rows:
             if "s:" + r["sensor"] not in known:
@@ -1031,31 +1746,66 @@ class Engine:
                               "label": "Bait docs" if r["sensor"] == "CANARY" else r["sensor"], "role": "canary",
                               "title": "Canary beacons (opened bait documents)", "online": True})
             ip = r["src_ip"]
-            if ip not in hosts:
+            if ip not in hosts and ip not in coll:
                 internal = self.is_internal(ip)
-                net = str(ipaddress.ip_network(ip + "/24", strict=False)) if internal else "Internet"
-                hosts[ip] = {"id": "h:" + ip, "kind": "host", "ip": ip, "label": self.host_label(ip), "level": 0,
-                             "internal": internal, "subnet": net}
-                subnets.setdefault(net, 0)
-                subnets[net] += 1
+                if not internal and scope == "all" and n_ext >= self.GRAPH_EXT_HOSTS:
+                    coll.add(ip)
+                else:
+                    n_ext += 0 if internal else 1
+                    net = str(ipaddress.ip_network(ip + "/24", strict=False)) if internal else "Internet"
+                    hosts[ip] = {"id": "h:" + ip, "kind": "host", "ip": ip, "label": ip, "level": 0,
+                                 "internal": internal, "subnet": net}
+                    subnets[net] = subnets.get(net, 0) + 1
+            if ip in coll:
+                c = cedges.get(r["sensor"])
+                if c is None:
+                    c = cedges[r["sensor"]] = {"from": self.COLLAPSED_ID, "to": "s:" + r["sensor"], "level": 0,
+                                               "count": 0, "protos": set(), "first": r["first"], "last": r["last"],
+                                               "collapsed": 0}
+                c["level"] = max(c["level"], r["lvl"])
+                c["count"] += r["n"]
+                c["collapsed"] += 1
+                c["protos"].update(x for x in (r["protos"] or "").split(",") if x)
+                c["first"], c["last"] = min(c["first"], r["first"]), max(c["last"], r["last"])
+                continue
             hosts[ip]["level"] = max(hosts[ip]["level"], r["lvl"])
-            edges.append({"from": "h:" + ip, "to": "s:" + r["sensor"], "level": r["lvl"], "count": r["n"],
+            pairs.append(r)
+        labels = self.host_labels(list(hosts))
+        for r in pairs:
+            edges.append({"from": "h:" + r["src_ip"], "to": "s:" + r["sensor"], "level": r["lvl"], "count": r["n"],
                           "protos": r["protos"], "first": r["first"], "last": r["last"]})
+        if coll:
+            subnets["Internet"] = subnets.get("Internet", 0) + 1
+            hosts[""] = {"id": self.COLLAPSED_ID, "kind": "host", "ip": "", "label": f"+{len(coll)} Internet sources",
+                         "level": max(c["level"] for c in cedges.values()), "internal": False, "subnet": "Internet",
+                         "collapsed": len(coll)}
+            for c in cedges.values():
+                c["protos"] = ",".join(sorted(c["protos"])) or None
+                edges.append(c)
         for net, n in subnets.items():
             nodes.append({"id": "n:" + net, "kind": "subnet", "label": net, "hosts": n})
-        for h in hosts.values():
+        for ip, h in hosts.items():
+            if ip in labels:
+                h["label"] = labels[ip]
             nodes.append(h)
             edges.append({"from": "n:" + h["subnet"], "to": h["id"], "kind": "member"})
+        rb = rollup.rebuilding(self.db)
         return {"nodes": nodes, "edges": edges, "hours": hours, "now": iso(datetime.now(timezone.utc)),
-                "truncated": truncated}
+                "truncated": truncated, "folded": fold["pairs"], "folded_events": fold["events"], "rebuilding": rb,
+                "collapsed": len(coll), "collapsed_events": sum(c["count"] for c in cedges.values())}
 
     def worldmap(self, hours=24, min_level=1):
-        """Public (non-internal) sources with GeoIP, for the T-Pot-style world attack map."""
+        """Public (non-internal) sources with GeoIP, for the T-Pot-style world attack map: worldmap_map (the range;
+        the API may serve it up to map_stale(hours) old) + worldmap_live (feed, decoys: every request)."""
+        d = self.worldmap_map(hours, min_level)
+        d.update(self.worldmap_live(hours, min_level))
+        return d
+
+    def worldmap_map(self, hours=24, min_level=1):
+        """The range part of the world map: sources, countries, organisations, notice, fold / truncation. "now" =
+        when it was computed (the API turns it into `as_of`)."""
         s = self._since(hours)
-        rows = self.db.execute(
-            "SELECT src_ip, MAX(level) lvl, COUNT(*) n, MIN(ts) first, MAX(ts) last, GROUP_CONCAT(DISTINCT sensor) sensors, "
-            "GROUP_CONCAT(DISTINCT proto) protos FROM events WHERE ts>=? AND src_ip IS NOT NULL AND allowlisted=0 "
-            "GROUP BY src_ip HAVING lvl>=? ORDER BY last DESC LIMIT 5000", (s, min_level)).fetchall()
+        rows, truncated, fold = rollup.sources(self.db, rollup.epoch(s), time.time(), min_level, self.WORLDMAP_MAX)
         points, countries, orgs, nogeo = [], {}, {}, 0
         for r in rows:
             ip = r["src_ip"]
@@ -1063,7 +1813,7 @@ class Engine:
                 continue
             g = self.geo.lookup(ip) or {}
             p = {"ip": ip, "level": r["lvl"], "count": r["n"], "first": r["first"], "last": r["last"],
-                 "sensors": [x for x in (r["sensors"] or "").split(",") if x], "protos": r["protos"], **g}
+                 "sensors": r["sensors"], "protos": r["protos"], **g}
             if not g.get("cc"):
                 nogeo += 1
             points.append(p)
@@ -1073,49 +1823,72 @@ class Engine:
             if g.get("org"):
                 o = orgs.setdefault(g["org"], {"org": g["org"], "asn": g.get("asn"), "ips": 0, "events": 0})
                 o["ips"] += 1; o["events"] += r["n"]
-        feed = self._worldmap_feed(s, min_level)
-        site = self.site_place()
         return {"hours": hours, "now": iso(datetime.now(timezone.utc)), "points": points, "nogeo": nogeo, "geo_sources": self.geo.sources,
                 "notice": self._worldmap_notice(points, s),
                 "countries": sorted(countries.values(), key=lambda c: -c["events"])[:15],
-                "orgs": sorted(orgs.values(), key=lambda o: -o["events"])[:10], "feed": feed,
-                "feed_level": max(2, int(min_level or 0)),
-                "site": site, "sensors": self.sensor_places(site)}
+                "orgs": sorted(orgs.values(), key=lambda o: -o["events"])[:10],
+                "truncated": truncated, "folded": fold["pairs"], "folded_events": fold["events"]}
 
-    FEED_PAGE = 500         # rows per page of the feed scan
+    def worldmap_pending(self, hours=24, min_level=1):
+        """worldmap_map's shape without reading the range (the API's answer while a long range is computed)."""
+        return {"hours": hours, "now": iso(datetime.now(timezone.utc)), "points": [], "nogeo": 0,
+                "geo_sources": self.geo.sources, "notice": None, "countries": [], "orgs": [], "truncated": False,
+                "folded": 0, "folded_events": 0}
+
+    def worldmap_live(self, hours=24, min_level=1):
+        """The per-request part of the world map: live feed, decoy places / online state, rollup rebuild."""
+        site = self.site_place()
+        return {"feed": self._worldmap_feed(self._since(hours), min_level), "feed_level": max(2, int(min_level or 0)),
+                "site": site, "sensors": self.sensor_places(site), "rebuilding": rollup.rebuilding(self.db)}
+
+    WORLDMAP_MAX = 5000     # sources per world-map answer (highest level first, then newest)
     FEED_SCAN_MAX = 25000   # hard cap of rows read per feed scan (each 5 s refresh runs at most two scans)
+
+    FEED_FLOOR_ROWS = 100_000   # x OPS_PER_ROW VM steps for the range-start probe: a busy 24 h range fits, 7/30 d not
+    FEED_FLOOR_SECONDS = 0.25
 
     def _range_start_id(self, since):
         """Re-review R2-L2 / final review R3-L2: the lowest id of any event in the time range, so a feed scan that
         finds fewer rows than it wants stops there instead of walking the whole table. MIN(id) over the ts index
         range (index-only, no table rows): a late event with an older timestamp (a sensor minutes behind) can no
-        longer move the bound up and hide the rows stored before it."""
-        r = self.db.execute("SELECT MIN(id) FROM events INDEXED BY ev_ts WHERE ts>=?", (since,)).fetchone()
+        longer move the bound up and hide the rows stored before it.
+        RC-64: that MIN reads EVERY index entry of the range (~9.8M on a busy 30 d map, seconds when cold), so it
+        runs under its own small read budget. When the budget cuts it the answer is 0 (no lower bound): the feed
+        scan is then bounded by FEED_SCAN_MAX alone, never wrong. None = no event in the range."""
+        r = None
+        with self.db.read_budget(rows=self.FEED_FLOOR_ROWS, seconds=self.FEED_FLOOR_SECONDS, nbytes=1 << 40) as b:
+            r = self.db.execute("SELECT MIN(id) FROM events INDEXED BY ev_ts WHERE ts>=?", (since,)).fetchone()
+        if b.hit:
+            return 0
         return r[0] if r and r[0] is not None else None
+
+    FEED_EXAMINE_MAX = 250_000  # rows one feed scan may EXAMINE (all its pages), besides FEED_SCAN_MAX matching rows
+    FEED_SCAN_SECONDS = 1.0     # time budget of one feed scan
 
     def _scan_external(self, since, level, want, lo_id=None):
         """The newest `want` events (level >= `level`, not allow-listed) from external sources, newest first.
-        Visits only ids in [lo_id, newest] (primary-key range), at most FEED_SCAN_MAX rows."""
+        Visits only ids in [lo_id, newest] (primary-key range), at most FEED_SCAN_MAX matching rows. RC-64: ONE
+        statement read as a stream (was: pages of 500 rows) under a read budget of FEED_EXAMINE_MAX rows examined /
+        FEED_SCAN_SECONDS. A level that matches rarely (no L4+ in 30 days) used to walk every event back to lo_id,
+        and with the range-start probe cut (lo_id 0, long ranges) it could walk the table. The rows found before the
+        budget ends are kept (streamed)."""
         if lo_id is None:
             lo_id = self._range_start_id(since)
             if lo_id is None:
                 return []
-        out, last, scanned = [], None, 0
-        while len(out) < want and scanned < self.FEED_SCAN_MAX:
-            args = [lo_id, since, level] + ([last] if last is not None else []) + \
-                [min(self.FEED_PAGE, self.FEED_SCAN_MAX - scanned)]
-            page = self.db.execute(
-                "SELECT * FROM events WHERE id>=? AND ts>=? AND level>=? AND allowlisted=0 AND src_ip IS NOT NULL"
-                + (" AND id<?" if last is not None else "") + " ORDER BY id DESC LIMIT ?", args).fetchall()
-            if not page:
-                break
-            scanned += len(page)
-            last = page[-1]["id"]
-            for r in page:
-                if not self.is_internal(r["src_ip"]):
-                    out.append(r)
-                    if len(out) >= want:
-                        break
+        out = []
+        with self.db.read_budget(rows=self.FEED_EXAMINE_MAX, seconds=self.FEED_SCAN_SECONDS, nbytes=1 << 40):
+            it = self.db.iter_rows(
+                "SELECT * FROM events WHERE id>=? AND ts>=? AND level>=? AND allowlisted=0 AND src_ip IS NOT NULL "
+                "ORDER BY id DESC LIMIT ?", (lo_id, since, level, self.FEED_SCAN_MAX))
+            try:
+                for r in it:                    # streamed: a budget cut keeps the rows already found
+                    if not self.is_internal(r["src_ip"]):
+                        out.append(r)
+                        if len(out) >= want:
+                            break
+            finally:
+                it.close()
         return out
 
     FEED_SIZE = 40          # rows in "Live external activity"
@@ -1130,8 +1903,8 @@ class Engine:
         - The newest FEED_HIGH L4+ events are always kept; the rest of the FEED_SIZE rows are the newest events
           of any level, so a burst of L2/L3 scanner traffic does not push an L4/L5 out.
         Cost (security review L4): bounded by the feed, not by the number of sources. Events are read newest first
-        in pages of FEED_PAGE rows (primary-key order) and the scan stops as soon as the feed is full, or after
-        FEED_SCAN_MAX rows (a hard cap per scan: an internal flood larger than that can still hide older external
+        as one stream (primary-key order) and the scan stops as soon as the feed is full, after FEED_SCAN_MAX
+        matching rows or FEED_EXAMINE_MAX rows examined (RC-64) (a hard cap per scan: an internal flood larger than that can still hide older external
         rows of that level, but never makes a refresh expensive). The L4+ reserve has its own scan, so L2/L3 noise
         cannot use up its budget. Sources are classified through the is_internal LRU."""
         lo = max(2, int(min_level or 0))
@@ -1147,7 +1920,7 @@ class Engine:
                 rows = {r["id"]: r for r in high} | {i: rows[i] for i in rest}
         feed = []
         for i in sorted(rows, reverse=True):
-            d = dict(rows[i]); d["data"] = json.loads(d["data"] or "{}"); d["desc"] = describe(d)
+            d = dict(rows[i]); d["data"] = _stored_data(d["data"]); d["desc"] = describe(d)
             g = self.geo.lookup(d["src_ip"]) or {}
             d["cc"], d["country"] = g.get("cc"), g.get("country")
             feed.append(d)
@@ -1227,41 +2000,19 @@ class Engine:
                 reasons.append("quiet")
         if not reasons:
             return None
-        internal = self.db.execute("SELECT COUNT(DISTINCT src_ip) FROM events WHERE ts>=? AND src_ip IS NOT NULL "
-                                   "AND level>=2 AND allowlisted=0", (since,)).fetchone()[0]
+        internal = rollup.distinct_sources(self.db, rollup.epoch(since), time.time(), 2)
         return {"reasons": reasons, "internal_sources": internal}
 
     def tokens_used(self, since):
-        """Token ids of baits really used (L5) since `since` (allowlisted sources excluded)."""
-        out = set()
-        for r in self.db.execute("SELECT data FROM events WHERE ts>=? AND level>=5 AND allowlisted=0 "
-                                 "AND type IN ('honeytoken.used','canary.hit')", (since,)):
-            try:
-                k = (json.loads(r["data"] or "{}") or {}).get("token")
-            except ValueError:
-                k = None
-            if isinstance(k, str) and k:
-                out.add(k)
-        return out
+        """Token ids of baits really used (L5) since `since` (allowlisted sources excluded), from bait_use."""
+        cut = since if isinstance(since, str) else iso(since)
+        return {k for k, v in rollup.bait_use(self.db, rollup.epoch(cut)).items() if v["last_na"] and v["last_na"] >= cut}
 
     def tokens(self):
-        """Every bait with its use: hits = real uses (L5), attempts = all events naming it (e.g. name-only)."""
-        hits = {}
-        for r in self.db.execute("SELECT data, ts, src_ip, level FROM events WHERE type IN ('honeytoken.used','canary.hit')"):
-            try:
-                d = json.loads(r["data"] or "{}")
-            except ValueError:
-                continue
-            k = d.get("token")
-            if not isinstance(k, str) or not k:
-                continue
-            h = hits.setdefault(k, {"hits": 0, "attempts": 0, "last": None, "sources": []})
-            h["attempts"] += 1
-            if (r["level"] or 0) >= 5:
-                h["hits"] += 1
-                h["last"] = max(h["last"] or "", r["ts"])
-                if r["src_ip"] not in h["sources"]:
-                    h["sources"].append(r["src_ip"])
+        """Every bait with its use (bait_use, kept for the incidents retention): hits = real uses (L5), attempts =
+        all events naming it (e.g. name-only), sources = up to 8 per day bucket of the hits."""
+        hits = {k: {"hits": v["hits"], "attempts": v["attempts"], "last": v["last"], "sources": v["sources"]}
+                for k, v in rollup.bait_use(self.db).items()}
         out = []
         for tid, t in self.fleet.all_tokens().items():
             h = hits.get(tid) or {"hits": 0, "attempts": 0, "last": None, "sources": []}

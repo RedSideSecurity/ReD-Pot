@@ -209,10 +209,25 @@ class TestKerberosTickets(ADBase):
         kerberosv5.sendReceive = grab
         self.addCleanup(setattr, kerberosv5, "sendReceive", orig)
         self.tgt("svc_print", self.cred("svc_print")["password"])
+        n = len(self.em.events)
         r = kdc.handle(captured[-1], ("10.0.0.5", 1000), 88, "kerberos", udp=True)
         tag, v = ber.one(r)
         self.assertEqual(tag, 0x7E)
         self.assertEqual(ber.as_int(ber.find(v[0][1], 0xA6)[0][1]), 52)
+        # RC-89 (pentest P-7): no ticket was issued over UDP, and the events say so; still L5 (right password)
+        self.assertEqual([e["result"] for e in self.since(n, "kerberos.as_req")], ["PREAUTH_OK_RESPONSE_TOO_BIG"])
+        used = self.since(n, "honeytoken.used")
+        self.assertEqual(len(used), 1)
+        self.assertIs(used[0]["success"], False)
+        self.assertIs(used[0]["password_ok"], True)
+        self.assertIs(used[0]["no_ticket"], True)
+        self.assertNotIn("TGT issued", used[0]["desc"])
+        self.assertFalse(self.since(n, "auth.success"))
+        ev = {"type": "honeytoken.used", "sensor": "DC01", "proto": "kerberos",
+              "data": {k: x for k, x in used[0].items() if k != "type"}}
+        self.assertEqual(scoring.score(ev), 5)
+        self.assertIn("correct password, no ticket issued (UDP)", scoring.describe(ev))
+        self.assertNotIn("successful login", scoring.describe(ev))
 
 
 class TestLDAPNTLM(ADBase):

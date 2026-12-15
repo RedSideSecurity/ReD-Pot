@@ -289,6 +289,7 @@ async function loadWorld() {
   if (!st.wall) $$("#wfeed [data-ip]").forEach(r => r.onclick = () => openHost(r.dataset.ip));
   $("#wfeedinfo").textContent = `L${d.feed_level || 2}+ · newest first, newest L4+ always kept · refreshes every 5 s`;
   wmNotice(d.notice);
+  if (typeof mapNote === "function") mapNote("#wfold", d);     // CE 1.0.2: folded pairs, rollup rebuild (text only)
   wmSiteInfo(d);
   $("#wattr").textContent = d.geo_sources.length ? `IP geolocation by DB-IP (db-ip.com), CC BY 4.0 · ${d.geo_sources.join(", ")}` :
     "No GeoIP database loaded — run: rpotctl.py geoip -d DEPLOY_DIR, then restart the console";

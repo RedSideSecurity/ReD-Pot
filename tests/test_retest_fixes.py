@@ -60,10 +60,10 @@ class TestSelfTestUdp(unittest.TestCase):
         self.assertEqual(I.ROLE_UDP["windows-file-server"], set())
         self.assertIn(389, I.ROLE_PORTS["windows-domain-controller"])          # 389 tcp stays a TCP check
         udp = ("  sl  local_address rem_address   st\n"
-               "   0: BE01A8C0:007B 00000000:0000 07 00000000:00000000\n"
-               "   1: BE01A8C0:0089 00000000:0000 07 00000000:00000000\n"
+               "   0: BE46A8C0:007B 00000000:0000 07 00000000:00000000\n"
+               "   1: BE46A8C0:0089 00000000:0000 07 00000000:00000000\n"
                "   2: 0100007F:0143 00000000:0000 07 00000000:00000000\n")
-        self.assertEqual(I._proc_listening(udp, "192.168.1.190", state="07"), {123, 137})
+        self.assertEqual(I._proc_listening(udp, "192.168.70.190", state="07"), {123, 137})
         self.assertEqual(I._proc_listening(udp, None, state="07"), {123, 137, 323})
 
 
@@ -95,7 +95,7 @@ class TestEngineRestartAndMapNotice(unittest.TestCase):
     def engine(self, d, cfg_extra=None):
         from rpot.console.engine import Engine
         cfg = {"company": {"name": "X"}, "console": {"watch_offline": False}, "internal_nets": ["192.168.0.0/16"],
-               "sensors": [{"name": "FS01", "role": "windows-file-server", "ip": "192.168.56.108"}]}
+               "sensors": [{"name": "FS01", "role": "windows-file-server", "ip": "192.168.76.108"}]}
         cfg.update(cfg_extra or {})
         return Engine(cfg, os.path.join(d, "rpot.db"))
 
@@ -103,12 +103,12 @@ class TestEngineRestartAndMapNotice(unittest.TestCase):
         """F5: decoy offline → console restarted → decoy back: the 'reporting again' note never came."""
         with tempfile.TemporaryDirectory() as d:
             e = self.engine(d)
-            e._sensor_alert({"name": "FS01", "role": "windows-file-server", "ip": "192.168.56.108"},
+            e._sensor_alert({"name": "FS01", "role": "windows-file-server", "ip": "192.168.76.108"},
                             "sensor.offline", "Sensor FS01 stopped reporting 130 s ago")
             e.db.commit()
             e2 = self.engine(d)
             self.assertIn("FS01", e2._offline)
-            e2._sensor_alert({"name": "FS01", "role": "windows-file-server", "ip": "192.168.56.108"},
+            e2._sensor_alert({"name": "FS01", "role": "windows-file-server", "ip": "192.168.76.108"},
                              "sensor.online", "Sensor FS01 is reporting again")
             e2.db.commit()
             self.assertNotIn("FS01", self.engine(d)._offline)       # back online: no repeated note next restart
@@ -119,7 +119,7 @@ class TestEngineRestartAndMapNotice(unittest.TestCase):
             e = self.engine(d)
             self.assertIn("internal_only", (e._worldmap_notice([], "2000-01-01T00:00:00Z") or {}).get("reasons", []))
             e2 = self.engine(os.path.join(d), {"sensors": [{"name": "FS01", "role": "windows-file-server",
-                                                            "ip": "192.168.56.108", "public_ip": "8.8.8.8"}]})
+                                                            "ip": "192.168.76.108", "public_ip": "8.8.8.8"}]})
             self.assertNotIn("internal_only", (e2._worldmap_notice([], "2000-01-01T00:00:00Z") or {}).get("reasons", []))
 
 

@@ -343,13 +343,13 @@ class TestConsoleIncident(unittest.TestCase):
 
     def test_pipe_flood_is_an_l4_incident_with_alert(self):
         from rpot.console import scoring
-        ev = self.ev("smb.pipe_flood", "192.168.56.10", resource="smb_pipe", cap="per_session", limit=8, refused=322)
+        ev = self.ev("smb.pipe_flood", "192.168.76.10", resource="smb_pipe", cap="per_session", limit=8, refused=322)
         self.assertEqual(scoring.score(ev), 4)
-        self.assertEqual(scoring.score(self.ev("resource.exhaustion", "192.168.56.10", resource="ssh_channel")), 4)
+        self.assertEqual(scoring.score(self.ev("resource.exhaustion", "192.168.76.10", resource="ssh_channel")), 4)
         self.assertEqual(scoring.describe(ev), "Decoy resource exhaustion attempt on FS01/smb: 322 SMB named-pipe "
                                                "opens refused (per-session cap 8)")
         self.eng.ingest([ev])
-        row = self.eng.db.execute("SELECT * FROM incidents WHERE src_ip='192.168.56.10'").fetchone()
+        row = self.eng.db.execute("SELECT * FROM incidents WHERE src_ip='192.168.76.10'").fetchone()
         self.assertEqual(row["level"], 4)
         self.assertTrue(row["title"].startswith("Decoy resource exhaustion attempt"))
         self.assertEqual([(a["alert"]["level"], a["event"]["type"]) for a in self.alerts()], [(4, "smb.pipe_flood")])
@@ -357,18 +357,18 @@ class TestConsoleIncident(unittest.TestCase):
     def test_saturation_is_a_decoy_incident_naming_the_holder(self):
         """G1: the thread-ceiling refusal of an innocent client must not become that client's incident; the decoy
         gets an L4 'saturated' incident naming the holder, with an alert line."""
-        top = [{"ip": "192.168.56.10", "conns": 1, "smb-pipe": 16}, {"ip": "10.0.0.7", "conns": 2}]
+        top = [{"ip": "192.168.76.10", "conns": 1, "smb-pipe": 16}, {"ip": "10.0.0.7", "conns": 2}]
         self.eng.ingest([self.ev("conn.flood", "10.1.1.1", reason="threads", limit=320, refused=726, top_sources=top)])
         self.assertIsNone(self.eng.db.execute("SELECT * FROM incidents WHERE src_ip='10.1.1.1'").fetchone())
         inc = self.eng.db.execute("SELECT * FROM incidents WHERE subject='sensor:FS01'").fetchone()
         self.assertEqual(inc["level"], 4)
         self.assertIn("saturated", inc["title"])
-        self.assertIn("192.168.56.10 (1 conns, 16 smb-pipe)", inc["title"])
+        self.assertIn("192.168.76.10 (1 conns, 16 smb-pipe)", inc["title"])
         self.assertIn("726 client(s) refused", inc["note"])
         a = self.alerts()
         self.assertEqual(len(a), 1)
         self.assertEqual((a[0]["level"], a[0]["alert"]["type"], a[0]["alert"]["top_sources"][0]["ip"]),
-                         (4, "decoy.saturated", "192.168.56.10"))
+                         (4, "decoy.saturated", "192.168.76.10"))
         self.eng.ingest([self.ev("conn.flood", "10.1.1.2", reason="global", limit=250, refused=800, top_sources=top)])
         self.assertEqual(len(self.alerts()), 1)                        # same decoy within the window: no repeat
         self.assertEqual(self.eng.db.execute("SELECT count(*) FROM incidents").fetchone()[0], 1)
@@ -379,7 +379,7 @@ class TestConsoleIncident(unittest.TestCase):
                             "'Decoy FS01: reporting again','[\"FS01\"]',1,1)")
         self.eng._svc_alerted[("FS01", "saturated")] = time.monotonic()   # even inside the rate-limit window
         self.eng.ingest([self.ev("conn.flood", "10.1.1.1", reason="threads", limit=320, refused=5,
-                                 top_sources=[{"ip": "192.168.56.10", "conns": 20}])])
+                                 top_sources=[{"ip": "192.168.76.10", "conns": 20}])])
         inc = self.eng.db.execute("SELECT * FROM incidents WHERE subject='sensor:FS01'").fetchone()
         self.assertEqual((inc["level"], inc["alerted_level"]), (4, 4))
         self.assertEqual(len(self.alerts()), 1)                        # level rise -> alert line

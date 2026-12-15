@@ -73,7 +73,7 @@ function nodeVis(n, L) {
     image: ICONS.workstation(n.level >= 2 ? c : "#6f9cff", n.level, !n.internal), opacity: dimmed ? .25 : 1,
     label: name ? `<b>${esc(name)}</b>\n<code>${esc(ip)}</code>` : `<code>${esc(ip)}</code>`,
     font: Object.assign({}, font, {size: 13, bold: {color: "#ffffff", size: 14}, mono: {color: "#a7a7b0", size: 12, face: "ui-monospace, monospace"}}),
-    title: `${n.label} · max ${LV[n.level]} (L${n.level}) · click for timeline`};
+    title: n.collapsed ? `${n.label} (collapsed) · max ${LV[n.level]} (L${n.level})` : `${n.label} · max ${LV[n.level]} (L${n.level}) · click for timeline`};
 }
 
 function edgeVis(e) {
@@ -188,7 +188,8 @@ async function loadGraph(refit) {
   const g = await api(`/api/graph?hours=${st.hours}&min_level=${$("#gmin").value}&scope=${$("#gscope").value}`);
   if (g.now) NM.skew = Date.parse(g.now) - Date.now();
   const tr = document.getElementById("gtrunc");
-  if (tr) tr.hidden = !g.truncated;                 // R4-L1: the server kept only GRAPH_MAX_GROUPS pairs
+  if (tr) tr.hidden = !g.truncated;                 // the server kept only GRAPH_MAX_GROUPS pairs
+  if (typeof mapNote === "function") mapNote("#gfold", g);     // CE 1.0.2: folded pairs, rollup rebuild (text only)
   // last-seen per decoy for the "hit recently" pulse
   const lastBy = {};
   for (const e of g.edges) if (e.kind !== "member") lastBy[e.to] = lastBy[e.to] > e.last ? lastBy[e.to] : e.last;
@@ -212,7 +213,7 @@ async function loadGraph(refit) {
     NM.net.on("click", p => {
       if (!p.nodes.length) { if (NM.focus) closeDrawer(); return; }
       const n = NM.nodes.get(p.nodes[0]).raw;
-      if (n.kind === "host") openHost(n.ip);
+      if (n.kind === "host") { if (!n.collapsed) openHost(n.ip); }      // the collapsed Internet node has no drawer
       else switchView("deception");
     });
     NM.layoutKey = key;

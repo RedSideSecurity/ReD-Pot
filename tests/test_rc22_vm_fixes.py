@@ -135,16 +135,16 @@ class TestSensorSshAllowlistB5(unittest.TestCase):
         self.assertIn("pass --allow-ssh", out)
         self.assertIn("would show host SSH next to the decoy", out)
         self.assertNotIn("sensor join", out)                          # stopped before anything happened
-        rc, out, _ = wizard_run([], ONE, "--yes", "--join", JOIN_FS, "--allow-ssh", "192.168.1.136/32", mode="sensor")
+        rc, out, _ = wizard_run([], ONE, "--yes", "--join", JOIN_FS, "--allow-ssh", "192.168.70.136/32", mode="sensor")
         self.assertEqual(rc, 0, out[-1500:])
         lines = [l.strip() for l in out.splitlines() if "-A REDPOT-IN " in l and "--dport" in l]
         sshp = re.search(r"move host SSH to port (\d+)", out).group(1)
         ssh = [l for l in lines if f"-p tcp --dport {sshp} " in l]
-        self.assertTrue(any("-s 192.168.1.136/32 -j RETURN" in l for l in ssh), ssh)
+        self.assertTrue(any("-s 192.168.70.136/32 -j RETURN" in l for l in ssh), ssh)
         self.assertTrue(any("-s 10.99.0.7/32 -j RETURN" in l for l in ssh), ssh)        # the admin's session
         self.assertFalse([l for l in ssh if l.endswith("-j RETURN") and " -s " not in l], ssh)   # no open RETURN
         self.assertFalse([l for l in ssh if "-s 203.0.113.20/32" in l], ssh)   # follow mode: not today's lease
-        self.assertIn("Host SSH may be used from: 192.168.1.136/32", out)
+        self.assertIn("Host SSH may be used from: 192.168.70.136/32", out)
 
     def test_decoy_on_another_interface_asks_nothing(self):
         rc, out, _ = wizard_run([], THREE, "--yes", "--join", JOIN_FS, "--mgmt-if", "eth0", "--decoy-if", "eth2",
@@ -153,54 +153,54 @@ class TestSensorSshAllowlistB5(unittest.TestCase):
         self.assertNotIn("Host SSH may be used from", out)
 
     def test_evaluator_ssh_from_the_decoy_lan(self):
-        """Rule level, like the VM repro: vm1 (not allow-listed) → sensor's moved SSH = RST; admin → open."""
+        """Rule level, like the VM repro: the lab VM (not allow-listed) → sensor's moved SSH = RST; admin → open."""
         r = _mod()
         old = os.environ.get("RPOT_TEST_IFACES")
         os.environ["RPOT_TEST_IFACES"] = "[]"
         try:
             with tempfile.TemporaryDirectory() as d, \
-                    mock.patch.dict(os.environ, {"SSH_CONNECTION": "192.168.1.136 50000 192.168.1.126 50952"}):
+                    mock.patch.dict(os.environ, {"SSH_CONNECTION": "192.168.70.136 50000 192.168.70.126 50952"}):
                 r.A.dry_run = False
-                ifs = [{"name": "enp0s3", "ip": "192.168.1.126", "prefix": 24, "state": "UP"}]
+                ifs = [{"name": "enp0s3", "ip": "192.168.70.126", "prefix": 24, "state": "UP"}]
                 st = {"join": JOIN, "ifs": {i["name"]: i for i in ifs}, "mgmt": "enp0s3", "single": True,
                       "allow": {"ssh": ["10.8.0.0/24"]}, "ports": {"ssh": 50952}, "move_ssh": True}
                 self.assertTrue(r.write_firewall(d, st, [{"name": "RS-WEB-03", "role": "linux-web-hosting",
-                                                          "ip": "192.168.1.126", "iface": "enp0s3"}]))
+                                                          "ip": "192.168.70.126", "iface": "enp0s3"}]))
                 txt = open(os.path.join(d, r.FIREWALL)).read()
         finally:
             r.A.dry_run = True
             os.environ.pop("RPOT_TEST_IFACES", None) if old is None else os.environ.__setitem__("RPOT_TEST_IFACES", old)
         rin = _rules(txt, "REDPOT-IN")
-        for ip in ("192.168.1.126", "192.168.1.77"):                       # today's lease and after a DHCP change
-            self.assertEqual(_verdict(rin, "enp0s3", ip, "tcp", 50952, src="192.168.1.190"), "closed")   # vm1
-            self.assertEqual(_verdict(rin, "enp0s3", ip, "tcp", 50952, src="192.168.1.136"), "open")     # session
+        for ip in ("192.168.70.126", "192.168.70.77"):                       # today's lease and after a DHCP change
+            self.assertEqual(_verdict(rin, "enp0s3", ip, "tcp", 50952, src="192.168.70.190"), "closed")   # lab VM
+            self.assertEqual(_verdict(rin, "enp0s3", ip, "tcp", 50952, src="192.168.70.136"), "open")     # session
             self.assertEqual(_verdict(rin, "enp0s3", ip, "tcp", 50952, src="10.8.0.20"), "open")         # allow-list
-            self.assertEqual(_verdict(rin, "enp0s3", ip, "tcp", 22, src="192.168.1.190"), "open")        # decoy SSH
+            self.assertEqual(_verdict(rin, "enp0s3", ip, "tcp", 22, src="192.168.70.190"), "open")        # decoy SSH
         r6 = _rules(txt, "REDPOT-IN6", "$IP6T")
         self.assertEqual(_verdict(r6, "enp0s3", "2001:db8::5", "tcp", 50952, src="2001:db8::99"), "closed")
         m, errors = apply_on_model(txt, "iptables")
         self.assertEqual(errors, [])
 
 
-SS_TCP = """LISTEN 0      4096   192.168.1.190:53       0.0.0.0:*    users:(("python-lowports",pid=2101,fd=9))
-LISTEN 0      4096   192.168.1.190:445      0.0.0.0:*    users:(("python-lowports",pid=2101,fd=7))
-LISTEN 0      4096   192.168.1.190:54559    0.0.0.0:*    users:(("sshd",pid=900,fd=3))
+SS_TCP = """LISTEN 0      4096   192.168.70.190:53       0.0.0.0:*    users:(("python-lowports",pid=2101,fd=9))
+LISTEN 0      4096   192.168.70.190:445      0.0.0.0:*    users:(("python-lowports",pid=2101,fd=7))
+LISTEN 0      4096   192.168.70.190:54559    0.0.0.0:*    users:(("sshd",pid=900,fd=3))
 LISTEN 0      4096       127.0.0.1:54559    0.0.0.0:*    users:(("sshd",pid=900,fd=4))
 """
 SS_UDP = """UNCONN 0      0      0.0.0.0%enp0s3:137      0.0.0.0:*    users:(("python-lowports",pid=2101,fd=12))
 UNCONN 0      0      0.0.0.0%enp0s3:138      0.0.0.0:*    users:(("python-lowports",pid=2101,fd=13))
-UNCONN 0      0       192.168.1.190:88       0.0.0.0:*    users:(("python-lowports",pid=2101,fd=10))
+UNCONN 0      0       192.168.70.190:88       0.0.0.0:*    users:(("python-lowports",pid=2101,fd=10))
 UNCONN 0      0      0.0.0.0%enp0s8:5353     0.0.0.0:*    users:(("avahi-daemon",pid=700,fd=12))
 UNCONN 0      0       [fe80::a00:27ff:fe00:1]%enp0s8:546 [::]:*    users:(("systemd-network",pid=600,fd=20))
 """
 IP_ADDR = [{"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"}]},
-           {"ifname": "enp0s3", "addr_info": [{"family": "inet", "local": "192.168.1.190"}]},
-           {"ifname": "enp0s8", "addr_info": [{"family": "inet", "local": "192.168.56.108"},
+           {"ifname": "enp0s3", "addr_info": [{"family": "inet", "local": "192.168.70.190"}]},
+           {"ifname": "enp0s8", "addr_info": [{"family": "inet", "local": "192.168.76.108"},
                                               {"family": "inet6", "local": "fe80::a00:27ff:fe00:1"}]}]
 
 
 class TestScopedListenersB6(unittest.TestCase):
-    """VM vm1: DC decoy on enp0s3 (its NBNS socket = 0.0.0.0%enp0s3:137), FS removed from enp0s8; add-decoy on
+    """Lab VM: DC decoy on enp0s3 (its NBNS socket = 0.0.0.0%enp0s3:137), FS removed from enp0s8; add-decoy on
     enp0s8 said 'ReD-Pot is already installed here'. The ss lines are the VM's format (ss -Hulnp)."""
 
     def owners(self, ip, ports=None):
@@ -220,7 +220,7 @@ class TestScopedListenersB6(unittest.TestCase):
             return {(o["port"], o["proto"]): o for o in r.port_owners(ip, ports)}
 
     def test_free_interface_next_to_a_dc_decoy(self):
-        o = self.owners("192.168.56.108")
+        o = self.owners("192.168.76.108")
         self.assertNotIn((137, "udp"), o)                 # the DC's NBNS is bound to enp0s3 only
         self.assertNotIn((138, "udp"), o)
         self.assertFalse([x for x in o.values() if x["kind"] == "redpot"], o)
@@ -228,17 +228,17 @@ class TestScopedListenersB6(unittest.TestCase):
 
     def test_add_decoy_audit_accepts_the_free_interface(self):
         r = _mod()
-        rows = list(self.owners("192.168.56.108").values())
+        rows = list(self.owners("192.168.76.108").values())
         with mock.patch.object(r, "port_owners", lambda ip, ports: rows), \
                 mock.patch("builtins.print") as pr:
             r.A.stop_conflicting = False
-            ok = r.audit_address({}, "192.168.56.108", "windows-file-server")
+            ok = r.audit_address({}, "192.168.76.108", "windows-file-server")
         text = " ".join(str(a) for c in pr.call_args_list for a in c.args)
         self.assertNotIn("ReD-Pot is already installed here", text)
         self.assertTrue(ok)                               # avahi on 5353: a warning, not a refusal (--yes)
 
     def test_the_dc_address_still_shows_its_decoy(self):
-        o = self.owners("192.168.1.190")
+        o = self.owners("192.168.70.190")
         self.assertEqual(o[(137, "udp")]["kind"], "redpot")         # scoped to enp0s3, which carries .190
         self.assertEqual(o[(445, "tcp")]["kind"], "redpot")
         self.assertNotIn((5353, "udp"), o)                          # avahi is bound to enp0s8
@@ -247,7 +247,7 @@ class TestScopedListenersB6(unittest.TestCase):
     def test_ss_local_address_forms(self):
         r = _mod()
         for text, want in (("0.0.0.0%enp0s3:137", ("0.0.0.0", "enp0s3", "137")), ("*:22", ("*", None, "22")),
-                           ("[::]:22", ("::", None, "22")), ("192.168.1.5:445", ("192.168.1.5", None, "445")),
+                           ("[::]:22", ("::", None, "22")), ("192.168.70.5:445", ("192.168.70.5", None, "445")),
                            ("[fe80::1]%eth0:546", ("fe80::1", "eth0", "546")), ("*%eth1:5353", ("*", "eth1", "5353"))):
             self.assertEqual(r.SS_LOCAL.match(text).groups(), want, text)
         self.assertTrue(r._listens_on("0.0.0.0", None, "10.0.0.5", set()))

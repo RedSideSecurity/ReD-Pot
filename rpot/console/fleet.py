@@ -128,6 +128,39 @@ class Fleet:
         names |= {r["name"] for r in self.db.execute("SELECT name FROM fleet")}
         return names
 
+    EXPOSED_TTL = 60.0
+
+    def exposed_names(self):
+        """Internet-facing decoys (cached EXPOSED_TTL s): a local decoy whose own address is public or that has
+        public_ip set, a local decoy on the manager's own address while console.public_ip is set (VPS), and an
+        enrolled remote decoy whose address is public. `is_internal` is the engine's classifier (set by the engine;
+        without it only explicit public_ip settings count)."""
+        now = time.monotonic()
+        hit = getattr(self, "_exposed", None)
+        if hit is not None and now - hit[0] < self.EXPOSED_TTL:
+            return hit[1]
+        internal = getattr(self, "is_internal", None)
+
+        def public(ip):
+            return isinstance(ip, str) and bool(ip) and internal is not None and not internal(ip)
+        c = self.cfg.get("console") or {}
+        pub = c.get("public_ip")
+        out = set()
+        for s in self.cfg.get("sensors", []):
+            ip = s.get("ip")
+            if s.get("public_ip") or public(ip) or (pub and ip and ip in (c.get("mgmt_ip"), pub)):
+                out.add(str(s["name"]).upper())
+        try:
+            rows = self.db.execute("SELECT name, ip FROM fleet WHERE revoked=0").fetchall()
+        except Exception:                               # noqa: BLE001 - no fleet table yet
+            rows = []
+        for r in rows:
+            if public(r["ip"]):
+                out.add(str(r["name"]).upper())
+        out = frozenset(out)
+        self._exposed = (now, out)
+        return out
+
     def sensor_ips(self):
         ips = {s.get("ip") for s in self.cfg.get("sensors", [])}
         ips |= {r["ip"] for r in self.db.execute("SELECT ip FROM fleet WHERE ip IS NOT NULL")}

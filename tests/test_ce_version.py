@@ -18,7 +18,11 @@ from rpot.common import edition  # noqa: E402
 
 class TestVersion(unittest.TestCase):
     def test_single_source(self):
-        self.assertEqual(rpot.VERSION, "1.0.1")      # the release this tree is (bump with rpot/__init__.py)
+        """rpot/__init__.py and the newest CHANGELOG release are the same version (release prep bumps both)."""
+        self.assertRegex(rpot.VERSION, r"^\d+\.\d+\.\d+$")
+        with open(os.path.join(REPO, "CHANGELOG.md"), encoding="utf-8") as f:
+            top = next(line for line in f if line.startswith("## "))
+        self.assertEqual(top.split()[1], rpot.VERSION, top)
 
     def test_installer_image_derived_from_package(self):
         self.assertEqual(R.VERSION, rpot.VERSION)

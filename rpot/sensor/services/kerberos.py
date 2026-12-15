@@ -13,7 +13,11 @@ It answers like a DC, and issues REAL tickets for the bait accounts whose keys i
 * TGS-REQ without a valid TGT         → KRB_AP_ERR_MODIFIED (41)
 A bait username seen without its secret (user lists, AS-REP roasting, wrong password) is only
 honeytoken.attempt (L4) — L5 needs the correct secret. Over UDP a ticket reply becomes
-KRB_ERR_RESPONSE_TOO_BIG (52) like Windows (the client retries over TCP).
+KRB_ERR_RESPONSE_TOO_BIG (52) like Windows (the client retries over TCP). Then no ticket was issued, and the events
+say so (RC-89, pentest P-7): kerberos.as_req result PREAUTH_OK_RESPONSE_TOO_BIG, kerberos.tgs_req result
+RESPONSE_TOO_BIG, honeytoken.used success false + password_ok true (still L5: the secret was used) and no
+auth.success. Answering 52 for a right password and 24 for a wrong one is what a real DC does over UDP; it is no
+extra oracle (the same password gets an AS-REP over TCP), and the use itself is the L5 alert.
 
 Events: kerberos.as_req (3), kerberos.tgs_req (3), kerberos.enum (3, user enumeration summary),
 auth.failed / auth.success, honeytoken.used (5), honeytoken.attempt (4).
@@ -324,7 +328,7 @@ class KDC:
         rnd = machine_key(self.secret, "svc:" + h["username"])           # old bait tree: uncrackable random key
         return {AES256: rnd, RC4: rnd[:16]}
 
-    def _tgs(self, r, src, port, proto, session):
+    def _tgs(self, r, src, port, proto, session, udp=False):
         ctx, realm = self.ctx, self.realm
         sname_t = r["sname_t"] or (1, [])
         tgt = self._tgt(r["padata"].get(1, b"")) if 1 in r["padata"] else None
@@ -357,10 +361,12 @@ class KDC:
         rep = self._kdc_rep(TGS_REP & 0x1F, 26, tgt["usage"], r, tgt["cname_t"], ticket, tgt["reply_etype"], tgt["reply_key"],
                             etype, sk, flags, sname_t, now)
         ctx.emit("kerberos.tgs_req", src, port, proto, session, spn=r["sname"], realm=r["realm"][:100], etypes=r["etypes"],
-                 result="TICKET_ISSUED", etype=etype, client=who)
-        if h:
-            ctx.emit("honeytoken.used", src, port, proto, session, token=h.get("token"), username=h["username"], success=True,
-                     desc=f"Kerberoasting of honey SPN {h.get('spn')} (service ticket issued, etype {etype}, requested by {who})",
+                 result="RESPONSE_TOO_BIG" if udp else "TICKET_ISSUED", etype=etype, client=who)
+        if h:                                               # a valid TGT of this KDC = the secret was used (L5)
+            how = "no ticket sent: UDP reply too big" if udp else "service ticket issued"
+            ctx.emit("honeytoken.used", src, port, proto, session, token=h.get("token"), username=h["username"],
+                     success=not udp, password_ok=True if udp else None, no_ticket=True if udp else None,
+                     desc=f"Kerberoasting of honey SPN {h.get('spn')} ({how}, etype {etype}, requested by {who})",
                      planted=f"{ctx.name}:ldap ({h['username']})")
         return rep
 
@@ -372,12 +378,13 @@ class KDC:
         except ValueError:
             ctx.emit("proto.interaction", src, port, proto, session, detail="non-Kerberos data")
             return None
-        rep = self._tgs(r, src, port, proto, session) if r["type"] == "tgs" else self._as(r, src, port, proto, session)
+        rep = (self._tgs(r, src, port, proto, session, udp) if r["type"] == "tgs"
+               else self._as(r, src, port, proto, session, udp))
         if udp and rep and rep[0] in (AS_REP, TGS_REP):    # Windows: > MaxDatagramReplySize → retry over TCP
             return krb_error(52, self.realm, ["krbtgt", self.realm])
         return rep
 
-    def _as(self, r, src, port, proto, session):
+    def _as(self, r, src, port, proto, session, udp=False):
         ctx, realm = self.ctx, self.realm
         user = (r["cname"] or "").split("/")[0]
         lu = user.lower()
@@ -402,16 +409,21 @@ class KDC:
         else:
             code = 25
         n = self._enum_gate(src[0])
+        issued = code == 0 and not udp                     # over UDP the AS-REP becomes error 52 (handle): no ticket
         if n <= ENUM_FULL or code != 6 or bait:
+            ok = "PREAUTH_OK_RESPONSE_TOO_BIG" if udp else "TGT_ISSUED"
             ctx.emit("kerberos.as_req", src, port, proto, session, username=user, preauth=r["preauth"],
-                     exists=code != 6, result=ERR.get(code, "TGT_ISSUED"), etypes=r["etypes"])
+                     exists=code != 6, result=ERR.get(code, ok), etypes=r["etypes"])
         elif n % 100 == 0:
             ctx.emit("kerberos.enum", src, port, proto, session, count=n, last=user)
         if verdict in ("ok", "skew"):                       # the bait's real secret was used
-            ctx.emit("honeytoken.used", src, port, proto, session, token=acct.get("token"), username=user, success=code == 0,
-                     desc="bait account authenticated to Kerberos (correct password" +
-                          (", TGT issued)" if code == 0 else ")"), planted=f"{ctx.name} baits")
-            if code == 0:
+            why = ("TGT issued" if issued else "no ticket sent: UDP reply too big" if code == 0
+                   else "logon refused: clock skew" if verdict == "skew" else "logon refused")
+            ctx.emit("honeytoken.used", src, port, proto, session, token=acct.get("token"), username=user, success=issued,
+                     password_ok=True if not issued else None, no_ticket=True if code == 0 and udp else None,
+                     desc=f"bait account authenticated to Kerberos (correct password, {why})",
+                     planted=f"{ctx.name} baits")
+            if issued:
                 ctx.emit("auth.success", src, port, proto, session, username=user, method="kerberos")
         elif code == 24:
             ctx.emit("auth.failed", src, port, proto, session, username=user, password=None, method="kerberos")

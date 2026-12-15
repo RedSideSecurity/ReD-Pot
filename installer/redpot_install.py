@@ -36,6 +36,8 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -52,6 +54,14 @@ def _read_version(repo=REPO):
 VERSION = _read_version()
 IMAGE = f"rpot:{VERSION}"
 REGISTRY_IMAGE = "ghcr.io/redsidesecurity/red-pot:" + VERSION   # prebuilt, published with each release
+# P-6 (RC-92): the prebuilt image is pulled BY DIGEST. The digest comes from the image manifest that the release
+# workflow attaches to the GitHub Release of this version (written only after the pushed image passed its checks).
+# Same trust as this checkout (repository write access), not the registry's: a re-pushed tag cannot swap the image.
+REGISTRY_REPO = REGISTRY_IMAGE.rpartition(":")[0]
+RELEASE_MANIFEST = "red-pot-image.json"
+RELEASE_MANIFEST_URL = ("https://github.com/RedSideSecurity/ReD-Pot/releases/download/"
+                        f"v{VERSION}/{RELEASE_MANIFEST}")
+IMAGE_PLATFORMS = ("linux/amd64", "linux/arm64")
 SRC_PATHS = ("Dockerfile", "requirements.txt", "rpotctl.py", "deploy", "rpot", "roles")
 RED, BOLD, DIM, GREEN, YEL, RST = "\033[38;5;196m", "\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[0m"
 ROLE_UDP = {}   # role → ports served ONLY over UDP (DC: ntp 123, nbns 137); filled by role_catalog()
@@ -794,32 +804,116 @@ def _image_src(ref):
     return (r.stdout or "").strip() if r.returncode == 0 else ""
 
 
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def parse_image_manifest(text, version=None, repo=None):
+    """The release image manifest (red-pot-image.json, written by release.yml) → dict. ValueError if it is not
+    for this version / image or a digest is malformed. The single parser: release.yml validates its own output
+    with this function (tests/test_release_workflow.py)."""
+    version, repo = version or VERSION, repo or REGISTRY_REPO
+    try:
+        m = json.loads(text)
+    except ValueError:
+        raise ValueError("not JSON") from None
+    if not isinstance(m, dict) or m.get("schema") != 1:
+        raise ValueError("unknown format")
+    if m.get("version") != version:
+        raise ValueError(f"it is for version {str(m.get('version'))[:40]}, not {version}")
+    if m.get("image") != repo:
+        raise ValueError(f"it is for image {str(m.get('image'))[:80]}, not {repo}")
+    if not isinstance(m.get("digest"), str) or not _DIGEST_RE.fullmatch(m["digest"]):
+        raise ValueError("bad image digest")
+    if not isinstance(m.get("src_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", m["src_sha256"]):
+        raise ValueError("bad source hash")
+    plats = m.get("platforms")
+    if not isinstance(plats, dict) or any(not isinstance(plats.get(p), str) or not _DIGEST_RE.fullmatch(plats[p])
+                                          for p in IMAGE_PLATFORMS):
+        raise ValueError("platform digests missing or malformed")
+    return m
+
+
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise OSError(f"refused redirect to a non-HTTPS address ({newurl[:60]})")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_image_manifest(url=None, timeout=20, limit=65536):
+    """(text, None) or (None, reason). HTTPS only (redirects included), certificate checked, size-capped."""
+    url = url or RELEASE_MANIFEST_URL
+    if not url.startswith("https://"):
+        return None, "not an HTTPS address"
+    opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+    try:
+        with opener.open(urllib.request.Request(url, headers={"User-Agent": "redpot-installer"}), timeout=timeout) as r:
+            blob = r.read(limit + 1)
+    except urllib.error.HTTPError as e:
+        return None, ("not published for this version" if e.code == 404 else f"HTTP {e.code}")
+    except (OSError, ValueError) as e:            # URLError, timeouts, TLS errors, refused redirects
+        return None, f"offline or GitHub unreachable ({str(getattr(e, 'reason', e))[:120]})"
+    if len(blob) > limit:
+        return None, "answer too large"
+    try:
+        return blob.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "answer is not text"
+
+
+def pull_verified_image(want):
+    """P-6: download the prebuilt image only by the digest published with the v<VERSION> release, then check its
+    source label (extra) and tag it. (True, None) or (False, why); on False nothing unverified is tagged."""
+    if A.dry_run:
+        info(f"{DIM}[dry-run] would fetch {RELEASE_MANIFEST_URL}{RST}")
+        run(["docker", "pull", "-q", f"{REGISTRY_REPO}@<digest of the v{VERSION} release>"], check=False, capture=True)
+        return True, None
+    text, why = fetch_image_manifest()
+    if text is None:
+        return False, f"could not get the digest of the v{VERSION} release image — {why}"
+    try:
+        m = parse_image_manifest(text)
+    except ValueError as e:
+        return False, f"the release image manifest was refused ({e})"
+    if m["src_sha256"] != want:
+        return False, (f"this checkout differs from the v{VERSION} release (local changes or a newer commit), "
+                       f"so the prebuilt image does not fit it")
+    ref = f"{REGISTRY_REPO}@{m['digest']}"
+    info(f"{DIM}{ref}{RST}")
+    r = run(["docker", "pull", "-q", ref], check=False, capture=True)   # docker checks the content against the digest
+    if r.returncode != 0:
+        lines = (r.stderr or r.stdout or "").strip().splitlines()
+        last = lines[-1][-160:] if lines else "no answer"
+        hint = ("the image is not public (yet)" if re.search(r"denied|unauthorized|forbidden", last, re.I)
+                else "not published for this version" if re.search(r"not found|manifest unknown", last, re.I)
+                else "offline or registry unreachable")
+        return False, f"could not download the prebuilt image — {hint} ({last})"
+    got = _image_src(ref)
+    if got != want:                                # extra check: should never differ from the manifest's src_sha256
+        return False, (f"the image with the release digest carries source label {got[:16] or 'none'}…, "
+                       f"not this checkout's {want[:16]}… — not used")
+    for tag in (IMAGE, REGISTRY_IMAGE):
+        run(["docker", "tag", ref, tag], check=False, quiet=True)
+    info(f"{GREEN}prebuilt image verified: digest {m['digest'][:19]}… is the one published with the v{VERSION} "
+         f"release, and its label matches this checkout{RST}")
+    return True, None
+
+
 def ensure_image():
-    """Prebuilt image from ghcr.io when it matches this checkout (fast, identical for every customer);
-    otherwise — offline, modified code, --build — build locally from this checkout."""
+    """Prebuilt image from ghcr.io, pulled by the digest published with this release, when it fits this checkout
+    (fast, identical for every customer); otherwise — offline, modified code, --build — build locally.
+    An image already tagged rpot:<VERSION> on this host (an earlier install, a local build, or an offline
+    docker load) is reused when its source label matches this checkout."""
     want = src_hash()
     if not A.dry_run and _image_src(IMAGE) == want:
-        info(f"{DIM}ReD-Pot image {IMAGE} is up to date{RST}")
+        info(f"{DIM}ReD-Pot image {IMAGE} is already on this host (label matches this checkout){RST}")
         return
     if not getattr(A, "build", False):
         banner("Downloading the ReD-Pot image")
-        info(f"{DIM}{REGISTRY_IMAGE}{RST}")
-        r = run(["docker", "pull", "-q", REGISTRY_IMAGE], check=False, capture=True)
-        if r.returncode == 0 or A.dry_run:
-            got = _image_src(REGISTRY_IMAGE)
-            if A.dry_run or got == want:
-                run(["docker", "tag", REGISTRY_IMAGE, IMAGE], check=False, quiet=True)
-                info(f"{GREEN}prebuilt image verified (built from exactly this code){RST}")
-                return
-            warn("the downloaded image was built from different code than this checkout "
-                 "(local changes or a newer commit) — building locally instead")
-        else:
-            why = (r.stderr or r.stdout or "").strip().splitlines()
-            why = why[-1][-160:] if why else "no answer"
-            hint = ("the image is not public (yet)" if re.search(r"denied|unauthorized|forbidden", why, re.I)
-                    else "not published for this version" if re.search(r"not found|manifest unknown", why, re.I)
-                    else "offline or registry unreachable")
-            warn(f"could not download the prebuilt image — {hint} ({why}) — building locally")
+        ok, why = pull_verified_image(want)
+        if ok:
+            return
+        warn(f"{why} — building locally instead")
     first = run(["docker", "image", "inspect", IMAGE], capture=True, check=False).returncode != 0
     banner("Building the ReD-Pot image" + (" (first install, a few minutes)" if first else " (cached, quick)"))
     r = run(["docker", "build", "-q", "--build-arg", f"SRC_SHA={want}", "--build-arg", f"VERSION={VERSION}", "-t", IMAGE, REPO], check=False, capture=True)
@@ -1680,7 +1774,7 @@ def _fw_check(dif, out_guard):
     hook (apply then hooks REDPOT-DOCKER into FORWARD itself); without ip6tables the IPv6 chains are missing, which is
     only fine where IPv6 is off. Prints what is missing and returns 1, so the unit does not start."""
     # either generation of a chain counts (RC-35 M2: REDPOT-* or REDPOT-*-B, see apply)
-    L = ["check() {   # are the chains in effect? (review F6: fail closed, never silently open)", '  bad=""',
+    L = ["check() {   # are the chains in effect? (fail closed, never silently open)", '  bad=""',
          '  { $IPT -C INPUT -j REDPOT-IN 2>/dev/null || $IPT -C INPUT -j REDPOT-IN-B 2>/dev/null; } || '
          'bad="$bad INPUT->REDPOT-IN"',
          "  { { $IPT -C DOCKER-USER -j REDPOT-DOCKER 2>/dev/null || $IPT -C DOCKER-USER -j REDPOT-DOCKER-B 2>/dev/null; } "
@@ -1741,7 +1835,10 @@ def firewall_text(mi, allow, ports, move_ssh, ttl=(), mgmt_if=None, decoys=(), o
     * Remote sensor: ports = {"ssh": …} only (no web UI / sensor API on that host → no REDPOT-DOCKER rules).
       follow=True (decoy on the manager-link interface, it follows DHCP — S-1 L14): rules match the
       interface, not the address of today's lease (decoy ports, SSH, TTL via -o).
-    * ttl: see ttl_targets (mangle chain REDPOT-TTL).
+    * ttl: see ttl_targets (mangle chain REDPOT-TTL, hooked from OUTPUT and POSTROUTING). RC-98: POSTROUTING also
+      catches what leaves without passing OUTPUT as this address — the reset of an admin port's REJECT in FORWARD
+      and the forwarded web UI / sensor API answers — so a non-allow-listed scan sees the same TTL on the hidden
+      admin ports as on every other closed port of a Windows decoy that shares the management address.
     Others get a TCP reset — exactly what a closed port sends — never a DROP: 'filtered' ports in a scan would
     point at the protected admin ports (B9). Every name and address here was validated (IFACE_RE, ipaddress).
     Returns (script, restricted)."""
@@ -1770,7 +1867,7 @@ def firewall_text(mi, allow, ports, move_ssh, ttl=(), mgmt_if=None, decoys=(), o
          "IP6T=$(command -v ip6tables || echo /usr/sbin/ip6tables)",
          'ARP_BAK="$(cd "$(dirname "$0")" && pwd)/arp-sysctl.bak"',
          "REAL_IPT=$IPT; REAL_IP6T=$IP6T; NEW=''; FAIL=''; V6=0",
-         "# Make-before-break (RC-35 M2): the rules exist in two generations, REDPOT-* and REDPOT-*-B. apply builds the",
+         "# Make-before-break: the rules exist in two generations, REDPOT-* and REDPOT-*-B. apply builds the",
          "# generation that is NOT in effect, hooks each of its chains only once it is complete (in front of the old",
          "# ones), and unhooks + deletes the old generation only after every new chain is hooked. At every moment one",
          "# complete generation is in effect; a failed build is dropped again and the old rules stay.",
@@ -1796,10 +1893,11 @@ def firewall_text(mi, allow, ports, move_ssh, ttl=(), mgmt_if=None, decoys=(), o
          "  for c in REDPOT-IN$1 REDPOT-DOCKER$1 REDPOT-OUT$1; do $IPT -F $c 2>/dev/null; $IPT -X $c 2>/dev/null; done",
          "  unhook $IP6T -D INPUT -j REDPOT-IN6$1; unhook $IP6T -D OUTPUT -j REDPOT-OUT6$1",
          "  for c in REDPOT-IN6$1 REDPOT-OUT6$1; do $IP6T -F $c 2>/dev/null; $IP6T -X $c 2>/dev/null; done",
-         "  unhook $IPT -t mangle -D OUTPUT -j REDPOT-TTL$1; $IPT -t mangle -F REDPOT-TTL$1 2>/dev/null",
+         "  unhook $IPT -t mangle -D OUTPUT -j REDPOT-TTL$1; unhook $IPT -t mangle -D POSTROUTING -j REDPOT-TTL$1",
+         "  $IPT -t mangle -F REDPOT-TTL$1 2>/dev/null",
          "  $IPT -t mangle -X REDPOT-TTL$1 2>/dev/null",
          "  return 0", "}",
-         "curgen() {   # the generation in effect: '' or -B ('none' if no REDPOT-IN* is hooked) — RC-35 R2-M1:",
+         "curgen() {   # the generation in effect: '' or -B ('none' if no REDPOT-IN* is hooked):",
          "  # new hooks are always inserted at position 1, so the OLDER generation is further down INPUT. From the oldest,",
          "  # take the first one hooked at EVERY hook point (gen_ok): a chain is hooked only once complete, so that one is",
          "  # complete. After an interrupted run both may be hooked; the half-built one is never chosen.",
@@ -1840,7 +1938,7 @@ def firewall_text(mi, allow, ports, move_ssh, ttl=(), mgmt_if=None, decoys=(), o
          '  for n in "$@"; do [ "$(cat /proc/sys/net/ipv6/conf/$n/disable_ipv6 2>/dev/null)" = 0 ] && return 0; done',
          "  return 1", "}"] + _fw_check(dif, out_guard) + _fw_gen_ok(dif, out_guard) + [
          "apply() {",
-         "  trap '' HUP INT TERM   # RC-35 M2: a dropped SSH session, Ctrl-C or a stray TERM must not stop a swap halfway",
+         "  trap '' HUP INT TERM   # a dropped SSH session, Ctrl-C or a stray TERM must not stop a swap halfway",
          "  CUR=$(curgen)",
          '  case "$CUR" in "") NEW=-B ;; *) NEW="" ;; esac',
          '  dropgen "$NEW"   # leftovers of an interrupted run: never the generation in effect',
@@ -1973,7 +2071,17 @@ def firewall_text(mi, allow, ports, move_ssh, ttl=(), mgmt_if=None, decoys=(), o
             src = f"-o {by_ip[ip]}" if follow and ip in by_ip else f"-s {ip}"
             L.append(f"    $IPT -t mangle -A REDPOT-TTL {src}{match} -j TTL --ttl-set 128 2>/dev/null || "
                      f"echo 'ReD-Pot: iptables TTL target (xt_TTL) unavailable - {ip} keeps TTL 64' >&2")
-        L += ["    $IPT -t mangle -I OUTPUT 1 -j REDPOT-TTL 2>/dev/null", "  fi"]
+            if not sports and not (follow and ip in by_ip):
+                # RC-98 (pentest R-1): replies that were routed, not sent from this address: the TCP reset of the
+                # admin-port REJECT in FORWARD (after DNAT its source is the container until NAT in POSTROUTING
+                # rewrites it) and the console's / sensor API's forwarded answers (TTL 63). Matched on the
+                # connection's ORIGINAL destination, so only answers to traffic sent to this address.
+                L.append(f"    $IPT -t mangle -A REDPOT-TTL -m conntrack --ctdir REPLY --ctorigdst {ip}"
+                         f" -j TTL --ttl-set 128 2>/dev/null || "
+                         f"echo 'ReD-Pot: iptables TTL target (xt_TTL) unavailable - {ip} keeps TTL 64' >&2")
+        # OUTPUT: this host's own packets; POSTROUTING (RC-98): also forwarded ones and FORWARD-chain resets
+        L += ["    $IPT -t mangle -I OUTPUT 1 -j REDPOT-TTL 2>/dev/null",
+              "    $IPT -t mangle -I POSTROUTING 1 -j REDPOT-TTL 2>/dev/null", "  fi"]
     L += ["  IPT=$REAL_IPT; IP6T=$REAL_IP6T",
           '  if [ -n "$FAIL" ]; then',
           '    dropgen "$NEW"',
@@ -1989,7 +2097,7 @@ def firewall_text(mi, allow, ports, move_ssh, ttl=(), mgmt_if=None, decoys=(), o
           "  fi",
           '  [ "$CUR" = none ] || dropgen "$CUR"   # every new chain is hooked: now the old generation goes',
           f"  arp_keep {' '.join(dif)}",
-          "  check   # every chain hooked, or a non-zero exit: the unit does not start (fail closed, review F6)", "}",
+          "  check   # every chain hooked, or a non-zero exit: the unit does not start (fail closed)", "}",
           # drop -B: take out generation -B only (update rollback: the 1.0.0 rules it restarts with use REDPOT-*)
           'case "$1" in apply) apply ;; remove) remove ;; check) check ;; drop) [ "$2" = -B ] && dropgen -B ;;'
           ' *) echo "usage: $0 apply|remove|check|drop -B"; exit 2 ;; esac']
@@ -2802,7 +2910,8 @@ def uninstall_plan(targets, keep, purge):
             L.append(f"{len(bks)} update backup(s) of the {k} in {UPDATE_BACKUP_ROOT}"
                      + (" — KEPT (--keep-data)" if keep else " (they hold a copy of the database and rpot.json)"))
     if purge:
-        L.append(f"Docker image {IMAGE}")
+        L.append("Docker images (those present; in use = reported, not forced): "
+                 + ", ".join(purge_image_tags([d for u, d, _ in targets if u])))
     return L
 
 
@@ -2833,6 +2942,7 @@ def uninstall():
     if not targets:
         warn("no ReD-Pot installation found (use --dir if installed elsewhere)")
     keep = A.keep_data
+    purge_tags = purge_image_tags([d for u, d, _ in targets if u]) if A.purge_image else []   # before compose goes
     plan = uninstall_plan(targets, keep, A.purge_image)
     if plan:
         info(("[dry-run] would remove / restore:" if A.dry_run else "This removes / restores:"))
@@ -2872,6 +2982,9 @@ def uninstall():
             os.remove(_marker(k))
         bks = [] if keep else _backups_of(k)
         for bdir in bks:
+            ext = _db_copy_of(bdir)
+            if ext and not ext.startswith(bdir + os.sep) and os.path.lexists(ext):
+                info(f"kept the database copy {ext} (made with --backup-dir; delete it by hand when no longer needed)")
             shutil.rmtree(bdir, ignore_errors=True)
         if bks:
             info(f"removed {len(bks)} update backup(s) of the {k} from {UPDATE_BACKUP_ROOT}")
@@ -2881,7 +2994,7 @@ def uninstall():
     if os.path.exists(MOTD):
         os.remove(MOTD)
     if A.purge_image:
-        run(["docker", "image", "rm", "-f", IMAGE], check=False, quiet=True)
+        purge_images(purge_tags)
     banner("ReD-Pot removed")
     info("Docker itself and any services you stopped before installing were left as they are.")
 
@@ -3098,8 +3211,10 @@ def install_sensor():
 
 
 def _clean_text(t):
-    """Text from a child process for the terminal: no control characters (no escape sequences)."""
-    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", t or "")
+    """Text from a child process or a database for the terminal: no control characters (no escape sequences) and no
+    Unicode format characters that reorder or hide text (bidi overrides, zero-width marks)."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]", "",
+                  t if isinstance(t, str) else "")
 
 
 def enroll(st, d):
@@ -3268,7 +3383,7 @@ def remove_pinned_route(d):
     return True
 
 
-def sensor_compose_text(name, role, ip, iface, follow):
+def sensor_compose_text(name, role, ip, iface, follow, limits=None):
     """docker-compose.yml of a remote sensor (CE, D-2): the relay sidecar on a Docker bridge (the only container
     that talks to the manager) + ONE decoy on the host network, answering on its interface's own address.
     follow (decoy on the manager-link interface): RPOT_SENSOR_IFACE — the decoy binds that interface's current
@@ -3293,6 +3408,7 @@ def sensor_compose_text(name, role, ip, iface, follow):
          (f"      RPOT_SENSOR_IFACE: \"{iface}\"" if follow else f"      RPOT_BIND_IP: \"{ip}\""),
          "      RPOT_PRIVDROP: \"1\"",
          "      RPOT_STDOUT: \"0\"",
+         *FGM.env_lines(limits),                  # decoy flood limits set with install.sh decoy-limits (only those)
          "    volumes:", "      - ./conf/sensor.json:/etc/rpot/sensor.json:ro", "      - ./conf/baits:/srv/rpot/baits:ro",
          "      - ./data:/var/lib/rpot", "      - relay-sock:/run/rpot", "    mem_limit: 192m", "    pids_limit: 384",
          "    read_only: true", "    tmpfs: [\"/tmp:size=16m,mode=1777\"]", "    logging:", "      driver: json-file",
@@ -3312,7 +3428,7 @@ def sensor_compose_text(name, role, ip, iface, follow):
 
 
 def write_sensor_compose(d, name, role, ip, iface, follow):
-    text = sensor_compose_text(name, role, ip, iface, follow)
+    text = sensor_compose_text(name, role, ip, iface, follow, limits=read_floodgate_conf(d))
     if A.dry_run:
         info(f"[dry-run] would write {d}/docker-compose.yml:")
         print(text, end="")
@@ -4202,7 +4318,9 @@ def set_access():
 
 
 # ----------------------------------------------------------------------------- update in place (RC-35)
-UPDATE_COMPAT = {("1.0.0", "1.0.1")}      # installed -> this installer; same rpot.json schema (2) and DB, no migration
+# installed -> this installer. Same rpot.json schema (2); 1.0.2's console migrates the database itself on start
+# (additive tables / indexes, background rebuild), so 1.0.0 (incl. its hotfix image) and 1.0.1 update directly.
+UPDATE_COMPAT = {("1.0.0", "1.0.1"), ("1.0.0", "1.0.2"), ("1.0.1", "1.0.2")}
 UPDATE_WAIT = 90                           # s: console answering / decoys running after the restart
 UNIT_FILE = "/etc/systemd/system/{}.service"
 
@@ -4218,6 +4336,57 @@ def installed_images(d):
     with open(p) as f:
         tags = re.findall(r"(?m)^\s*image:\s*(\S+)\s*$", f.read())
     return list(dict.fromkeys(tags))
+
+
+# F2: the only image tags uninstall --purge-image may delete (a local tag, a 1.0.0 hotfix tag, the registry twin)
+LOCAL_TAG_RE = IMAGE_TAG_RE
+GHCR_TAG_RE = r"ghcr\.io/redsidesecurity/red-pot:(\d+\.\d+\.\d+)"
+GHCR_REPO = "ghcr.io/redsidesecurity/red-pot"
+
+
+def with_registry_twins(tags):
+    """Every local rpot:X.Y.Z[-hotfixN] tag followed by its ghcr.io/redsidesecurity/red-pot:X.Y.Z twin; ghcr tags
+    kept; anything else dropped. Order kept, no duplicates."""
+    out = []
+    for t in tags:
+        m = re.fullmatch(LOCAL_TAG_RE, t)
+        if m:
+            out += [t, f"{GHCR_REPO}:{m.group(1)}"]
+        elif re.fullmatch(GHCR_TAG_RE, t):
+            out.append(t)
+    return list(dict.fromkeys(out))
+
+
+def purge_image_tags(dirs):
+    """Tags uninstall --purge-image removes: every tag of the installs' compose files plus this installer's IMAGE,
+    each with its registry twin. Only the two fixed tag patterns ever qualify (no foreign image)."""
+    tags = [t for d in dirs for t in installed_images(d)] + [IMAGE]
+    return with_registry_twins(tags)
+
+
+def purge_images(tags):
+    """docker image rm per tag: no -f, no prune. A tag that is not on this host is skipped; a tag still used by a
+    container (or otherwise refused by Docker) is reported, never forced."""
+    gone, kept = [], []
+    for t in tags:
+        if not (re.fullmatch(LOCAL_TAG_RE, t) or re.fullmatch(GHCR_TAG_RE, t)):
+            continue                                   # defence in depth: never a foreign tag
+        if run(["docker", "image", "inspect", "--format", "{{.Id}}", t], check=False, capture=True).returncode != 0:
+            continue
+        r = run(["docker", "image", "rm", t], check=False, capture=True)
+        if r.returncode == 0:
+            gone.append(t)
+        else:
+            why = ((r.stderr or r.stdout or "").strip().splitlines() or ["refused by Docker"])[-1][:200]
+            kept.append(t)
+            warn(f"Docker image {t} was kept: {why}")
+    if gone:
+        info("removed the Docker image(s) " + ", ".join(gone))
+    if kept:
+        info(f"{DIM}Remove the kept image(s) after stopping what uses them: sudo docker image rm {' '.join(kept)}{RST}")
+    if not gone and not kept:
+        info(f"{DIM}no ReD-Pot Docker image was present{RST}")
+    return gone, kept
 
 
 def installed_version(d):
@@ -4276,8 +4445,45 @@ def _db_path(kind, d):
         return None
     r = run(["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", "redpot_console-data"], check=False, capture=True)
     mp = (r.stdout or "").strip() if r.returncode == 0 else ""
-    p = os.path.join(mp, "rpot.db") if mp else ""
-    return p if p and os.path.isfile(p) else None
+    if not mp:
+        return None
+    p = os.path.join(mp, "rpot.db")
+    if not os.path.lexists(p):
+        return None
+    why = db_file_problem(mp, p)
+    if why:
+        die(f"the console database {why} — refusing to read it as root, not updating")
+    return p
+
+
+def db_file_problem(mp, p):
+    """None, or why the database at p (in the volume mount point mp) must not be opened by root: the volume dir must
+    be a real directory (no symlink on its path), rpot.db (and -wal / -shm when present) a regular file with exactly
+    one link, owned by the console's uid 10001 (a symlink, FIFO, device or hard link to another file is refused)."""
+    if not mp.startswith("/") or os.path.realpath(mp) != os.path.normpath(mp):
+        return f"volume path {mp} is or goes through a symlink"
+    try:
+        st = os.lstat(mp)
+    except OSError as e:
+        return f"volume path {mp}: {e.strerror}"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"volume path {mp} is not a directory"
+    for f in (p, p + "-wal", p + "-shm"):
+        if f != p and not os.path.lexists(f):
+            continue
+        try:
+            st = os.lstat(f)
+        except OSError as e:
+            return f"{f}: {e.strerror}"
+        if not stat.S_ISREG(st.st_mode):
+            kind = ("a symlink" if stat.S_ISLNK(st.st_mode) else "a FIFO" if stat.S_ISFIFO(st.st_mode) else
+                    "a directory" if stat.S_ISDIR(st.st_mode) else "not a regular file")
+            return f"{f} is {kind}"
+        if st.st_nlink != 1:
+            return f"{f} has {st.st_nlink} hard links (expected 1)"
+        if st.st_uid != DECOY_UID:
+            return f"{f} is owned by uid {st.st_uid}, not the console's uid {DECOY_UID}"
+    return None
 
 
 UPDATE_BACKUP_ROOT = "/var/backups/redpot"   # root 0700, OUTSIDE the install dir (rpotctl compose chowns that to 10001)
@@ -4312,7 +4518,482 @@ def _update_files(kind, d):
     return out
 
 
-def backup_install(kind, d, cur):
+# ----------------------------------------------------------------------------- CE 1.0.2 update pre-check (W7)
+# Before the "Update now?" prompt: the update backup copies the whole database, so its space is checked first, with
+# the numbers printed (a VPS often has one disk: a copy that fills it would stop the live console). Rules (design
+# 1.0.2 §3.2): S = rpot.db + rpot.db-wal; backup fs needs S x 1.05 + 512 MiB; the DB fs needs room for the migration's
+# growth G = 10 % of S + 256 MiB plus a reserve max(1 GiB, 5 % of the fs); both on one fs: S x 1.05 + G + reserve.
+MIB, GIB = 1 << 20, 1 << 30
+# Update backup time model (measured in the lab and on a 4.4 GB RAM test VM, numbers in backup_eta). The copy (sqlite
+# backup API) reads the database in page order: sequential, disk-bound. PRAGMA quick_check then walks every b-tree of
+# the copy; the index b-trees of a busy install are scattered over the file, so from a cold page cache the walk is
+# random I/O: SQLite's read() path then costs ~5 min/GiB on the lab disk and >13 min/GiB on the slower lab VM. Through mmap the
+# kernel reads around each fault and the same walk was ~11x faster; SQLite caps mmap at 2 GiB (Debian build), so the
+# part of a bigger copy beyond that window is read sequentially into the page cache first when the memory budget
+# holds it, and the whole copy when it all fits. The helper container's memory limit also caps its page cache, so the
+# backup helper gets a limit that holds the copy as far as the host has memory available (check_memory).
+COPY_RATE = 25 * 10 ** 6            # bytes/s expected (slower lab VM: 3.1 GiB in 98-135 s; lab 24 MB/s)
+COPY_WORST_RATE = 10 * 10 ** 6      # bytes/s for the limit
+MMAP_MAX = 2147418112               # SQLite's default compile-time mmap cap (Debian libsqlite3)
+HOT_S_PER_GIB, HOT_WORST_S_PER_GIB = 20, 60                    # cached copy (lab: 4 s/GiB, CPU-bound)
+# cold, inside the mmap window: lab 30 s/GiB; slower lab VM ~230 s/GiB: 3.1 GiB update copy, 36 % pre-read,
+# check 516 s real vs 312 s printed. 240 anchors the ETA on that slower disk so it errs long, not short.
+COLD_MMAP_S_PER_GIB, COLD_MMAP_WORST_S_PER_GIB = 240, 600
+COLD_READ_S_PER_GIB, COLD_READ_WORST_S_PER_GIB = 900, 1800     # cold, read() path (lab 5.4, slower lab VM > 13 min/GiB)
+LIMIT_MARGIN = 2.0
+LONG_BACKUP_S = 30 * 60             # above this the pre-check says so and names the faster ways
+HELPER_MIN_MEMORY = 512 * MIB
+HELPER_OVERHEAD = 384 * MIB         # python + SQLite inside the helper, not available as page cache
+HOST_RESERVE = 768 * MIB            # left to the host and the running console when the backup helper's limit is chosen
+NO_DB_BACKUP_PHRASE = "UPDATE WITHOUT DATABASE BACKUP"
+NO_DB_BACKUP_READ = 64
+BACKUP_DIR_FSTYPES = ("ext2", "ext3", "ext4", "xfs", "btrfs", "zfs")           # local file systems only
+BACKUP_DIR_FORBIDDEN = ("/proc", "/sys", "/dev", "/run", "/boot", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+                        "/tmp", "/var/tmp", "/dev/shm", "/var/run", "/var/lib/docker", "/var/lib/containerd")
+MOUNTINFO = "/proc/self/mountinfo"
+BACKUP_DIR_WALK_TOP = "/"                    # the owner / mode walk checks every dir up to and including this one
+META_INFO_KEYS = ("db_backup", "db_backup_at", "db_copy")    # meta.json entries that are not restored files
+
+
+def _gib(n):
+    return f"{n / GIB:.1f} GiB" if n >= GIB else f"{max(0, n) / MIB:.0f} MiB"
+
+
+def _mins(sec):
+    if sec >= 5400:
+        h, m = divmod(round(sec / 60), 60)
+        return f"{h} h {m} min" if m else f"{h} h"
+    return f"{max(1, round(sec / 60))} min" if sec >= 90 else f"{max(1, int(sec))} s"
+
+
+def _under(p, top):
+    return p == top or p.startswith(top.rstrip("/") + "/")
+
+
+def _unescape_mount(p):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), p)
+
+
+def fs_type(p):
+    """Type of the file system holding p (longest mount point at or above p, from /proc/self/mountinfo), or None."""
+    best, typ = "", None
+    try:
+        with open(MOUNTINFO, "rb") as f:
+            raw = f.read(1 << 20).decode("utf-8", "replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        parts = line.split(" ")
+        if " - " not in line or len(parts) < 7:
+            continue
+        mp = _unescape_mount(parts[4])
+        post = line.split(" - ", 1)[1].split(" ")
+        if _under(p, mp) and len(mp) >= len(best):
+            best, typ = mp, (post[0] if post else None)
+    return typ
+
+
+def backup_dir_problem(p, d):
+    """None, or why PATH may not take the update's database copy (--backup-dir). Root writes there, so: absolute and
+    normalised, no symlink anywhere, PATH and every dir above it a real dir owned by root without group/other write
+    (a sticky /tmp-style dir fails too), not a system path / Docker's data / the update backup root / the install
+    dir, and a local file system (no tmpfs = RAM, no nfs/cifs/fuse/overlay)."""
+    if not isinstance(p, str) or not p.startswith("/") or "\0" in p or "\n" in p or len(p) > 4000:
+        return "give an absolute path"
+    if os.path.normpath(p) != p or p == "/":
+        return "give a normalised absolute path (not /)"
+    for f in BACKUP_DIR_FORBIDDEN:
+        if _under(p, f):
+            return f"{p} is under {f} (a system path or Docker's data)"
+    if _under(p, UPDATE_BACKUP_ROOT) or _under(UPDATE_BACKUP_ROOT, p):
+        return f"{p} is, holds or is inside {UPDATE_BACKUP_ROOT} (the default place: give another file system)"
+    rd = os.path.realpath(d)
+    if _under(p, rd) or _under(p, d) or _under(rd, p):
+        return f"{p} is the install dir, inside it or above it"
+    if not os.path.lexists(p):
+        return f"{p} does not exist (create or mount it first: owner root, mode 0700)"
+    if os.path.realpath(p) != p:
+        return f"{p} is or goes through a symlink"
+    cur = p
+    while True:
+        try:
+            st = os.lstat(cur)
+        except OSError as e:
+            return f"{cur}: {e.strerror}"
+        if not stat.S_ISDIR(st.st_mode):
+            return f"{cur} is not a directory"
+        if st.st_uid != 0 and not (os.geteuid() != 0 and st.st_uid == os.geteuid()):
+            return f"{cur} is owned by uid {st.st_uid}: it and every directory above it must be owned by root"
+        if st.st_mode & 0o022:
+            return (f"{cur} is writable by group / others (mode {stat.S_IMODE(st.st_mode):04o}): it and every "
+                    f"directory above it must not be")
+        if cur in (BACKUP_DIR_WALK_TOP, "/"):
+            break
+        cur = os.path.dirname(cur)
+    t = fs_type(p)
+    if t not in BACKUP_DIR_FSTYPES:
+        return (f"{p} is on a {t or 'unknown'} file system: use a local disk ({', '.join(BACKUP_DIR_FSTYPES)}; no "
+                f"tmpfs, network or overlay file system)")
+    return None
+
+
+def _fs(p):
+    """(st_dev, free bytes for root, size) of the file system holding p (its nearest existing ancestor)."""
+    while not os.path.lexists(p) and p != "/":
+        p = os.path.dirname(p)
+    sv = os.statvfs(p)
+    return os.stat(p).st_dev, sv.f_bavail * sv.f_frsize, sv.f_blocks * sv.f_frsize
+
+
+def db_bytes(db):
+    """S = rpot.db + rpot.db-wal (lstat sizes)."""
+    n = os.lstat(db).st_size
+    w = db + "-wal"
+    if os.path.lexists(w):
+        n += os.lstat(w).st_size
+    return n
+
+
+def mem_available(path="/proc/meminfo"):
+    """MemAvailable of the host in bytes, or None."""
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def check_memory(nbytes, avail=None):
+    """Memory limit (bytes) of the backup helper container: the copy + the check's 128 MiB cache + 256 MiB, as far as
+    the host has it available (HOST_RESERVE kept free), at least HELPER_MIN_MEMORY."""
+    avail = mem_available() if avail is None else avail
+    want = nbytes + HELPER_OVERHEAD
+    return int(max(HELPER_MIN_MEMORY, min(want, (avail or 0) - HOST_RESERVE)))
+
+
+def check_plan(nbytes, mem):
+    """How the check of an nbytes copy runs with the helper limit mem (same rule as the child): -> dict of bytes
+    preread (read sequentially first), hot (checked from the page cache), mmap_cold, read_cold."""
+    budget = max(0, mem - HELPER_OVERHEAD)
+    m = min(nbytes, MMAP_MAX)
+    tail = nbytes - m
+    if budget >= nbytes:
+        return {"preread": nbytes, "hot": nbytes, "mmap_cold": 0, "read_cold": 0, "budget": budget}
+    if tail and budget >= tail:
+        return {"preread": tail, "hot": tail, "mmap_cold": m, "read_cold": 0, "budget": budget}
+    return {"preread": 0, "hot": 0, "mmap_cold": m, "read_cold": tail, "budget": budget}
+
+
+def cached_fraction(nbytes, mem):
+    """Share of the copy checked from the page cache."""
+    return 1.0 if nbytes <= 0 else check_plan(nbytes, mem)["hot"] / nbytes
+
+
+def backup_eta(nbytes, mem=None):
+    """(copy_s, check_s) expected for the update backup of an nbytes database with the helper memory limit mem.
+    Measured: lab, 0.45 GiB copy, 512 MiB cgroup, copy evicted: quick_check via read() 147 s, via mmap 13 s,
+    after one sequential read 1.9 s; backup copy 24 MB/s. Slower lab VM: copy ~25 MB/s, read() check > 40 min for 3.1 GiB.
+    Slower lab VM (1.0.2): 3.1 GiB, 1.1 GiB tail pre-read, 2 GiB mmap window cold: copy 90 s, check 516 s."""
+    mem = check_memory(nbytes) if mem is None else mem
+    p = check_plan(nbytes, mem)
+    check = (p["preread"] / COPY_RATE + p["hot"] / GIB * HOT_S_PER_GIB + p["mmap_cold"] / GIB * COLD_MMAP_S_PER_GIB
+             + p["read_cold"] / GIB * COLD_READ_S_PER_GIB)
+    return nbytes / COPY_RATE, check
+
+
+def backup_timeout(nbytes, mem=None):
+    """Limit for copy + quick_check: worst-case rates x LIMIT_MARGIN, at least 10 min. Cached parts may be taken back
+    by other processes meanwhile: the mmap window counts as cold, a cached tail as half cold."""
+    mem = check_memory(nbytes) if mem is None else mem
+    p = check_plan(nbytes, mem)
+    m = min(nbytes, MMAP_MAX)
+    tail = nbytes - m
+    tail_cold = p["read_cold"] + 0.5 * (tail - p["read_cold"])
+    worst = (nbytes / COPY_WORST_RATE + p["preread"] / COPY_WORST_RATE + m / GIB * COLD_MMAP_WORST_S_PER_GIB
+             + tail_cold / GIB * COLD_READ_WORST_S_PER_GIB + (tail - tail_cold) / GIB * HOT_WORST_S_PER_GIB)
+    return int(max(600, 120 + LIMIT_MARGIN * worst))
+
+
+def update_space(db, bdir):
+    """Numbers for the pre-check: S, the two file systems and what each needs."""
+    s = db_bytes(db)
+    dev_d, free_d, size_d = _fs(os.path.dirname(db))
+    dev_b, free_b, _size_b = _fs(bdir)
+    g = s // 10 + 256 * MIB
+    reserve = max(GIB, size_d // 20)
+    need_b = s * 105 // 100 + 512 * MIB
+    same = dev_d == dev_b
+    need_same = s * 105 // 100 + g + reserve
+    need_d = g + reserve
+    return {"S": s, "free_d": free_d, "free_b": free_b, "same": same, "need_b": need_b, "need_d": need_d,
+            "need_same": need_same, "G": g, "reserve": reserve,
+            "backup_ok": (free_d >= need_same) if same else (free_b >= need_b and free_d >= need_d),
+            "db_ok": free_d >= need_d}
+
+
+def _space_lines(sp, bdir, db):
+    L = [f"database            {_gib(sp['S'])}  ({db} + -wal)"]
+    if sp["same"]:
+        L.append(f"free on its disk    {_gib(sp['free_d'])}  — the copy in {bdir} is on the same disk: needs "
+                 f"{_gib(sp['need_same'])} (copy {_gib(sp['S'] * 105 // 100)} + growth {_gib(sp['G'])} + reserve "
+                 f"{_gib(sp['reserve'])})")
+    else:
+        L.append(f"free for the copy   {_gib(sp['free_b'])} in {bdir}  — needs {_gib(sp['need_b'])}")
+        L.append(f"free on the DB disk {_gib(sp['free_d'])}  — needs {_gib(sp['need_d'])} (growth {_gib(sp['G'])} + "
+                 f"reserve {_gib(sp['reserve'])})")
+    mem = check_memory(sp["S"])
+    cp, ck = backup_eta(sp["S"], mem)
+    L.append(f"time                backup: copy ≈ {_mins(cp)}, check ≈ {_mins(ck)} (limit "
+             f"{_mins(backup_timeout(sp['S'], mem))}; checked from memory: "
+             f"{round(cached_fraction(sp['S'], mem) * 100)} % of the copy). The console keeps running and storing events "
+             f"meanwhile; it stops only after the backup, for the restart (about 1-2 min)")
+    if cp + ck > LONG_BACKUP_S:
+        L.append(f"{YEL}long backup{RST}         the copy is checked page by page (PRAGMA quick_check); on this disk that "
+                 f"may take {_mins(cp + ck)} or more. Faster: --backup-dir PATH on a faster (SSD) disk, or free memory "
+                 f"(the check is quicker when the copy fits in the page cache). Last resort: --no-db-backup (typed "
+                 f"confirmation; a damaged database could then not be restored)")
+    return L
+
+
+def _confirm_no_db_backup(sp):
+    """--no-db-backup: only after typing the exact phrase on a terminal. --yes, an environment variable or piped
+    input never replace it (stdin must be a TTY)."""
+    if not os.isatty(0):
+        die("--no-db-backup needs an interactive confirmation (typed on a terminal); --yes does not replace it — "
+            "not updating. Free space or use --backup-dir PATH on another disk instead.")
+    warn("--no-db-backup: the update runs WITHOUT a copy of the database")
+    if sp["backup_ok"]:
+        info(f"A backup would fit (need {_gib(sp['need_same'] if sp['same'] else sp['need_b'])}, free "
+             f"{_gib(sp['free_d'] if sp['same'] else sp['free_b'])}): without this option it is made.")
+    print(f"  If {VERSION} damages the database, there is no copy to go back to. An automatic rollback restores the\n"
+          f"  image, configuration, unit and firewall, and the previous version then runs on the database as {VERSION}\n"
+          f"  left it. The manual full-database rollback is NOT available.")
+    print(f"  To go on, type exactly:  {BOLD}{NO_DB_BACKUP_PHRASE}{RST}")
+    try:
+        sys.stdout.write("  > ")
+        sys.stdout.flush()
+        line = sys.stdin.readline(NO_DB_BACKUP_READ + 2)
+    except (OSError, ValueError):
+        line = ""
+    try:
+        import termios
+        termios.tcflush(0, termios.TCIFLUSH)       # an over-long line leaves nothing for the next prompt
+    except Exception:                              # termios.error, no termios, stdin replaced: nothing to flush
+        pass
+    if line.endswith("\n"):
+        line = line[:-1]
+    if line.endswith("\r"):
+        line = line[:-1]
+    if len(line) > NO_DB_BACKUP_READ or line != NO_DB_BACKUP_PHRASE:
+        die("the confirmation did not match — not updating, nothing changed")
+    info("confirmed: the update runs without a database backup")
+
+
+def update_precheck(kind, d):
+    """-> (db path or None, space numbers or None). Dies (nothing changed) when the space is short, a --backup-dir is
+    refused, or --no-db-backup is not confirmed."""
+    if kind != "manager":
+        if getattr(A, 'backup_dir', None) or getattr(A, 'no_db_backup', False):
+            die("--backup-dir / --no-db-backup are for a manager (a remote sensor has no database) — not updating")
+        return None, None
+    if getattr(A, 'backup_dir', None) and getattr(A, 'no_db_backup', False):
+        die("--backup-dir and --no-db-backup together — choose one")
+    if getattr(A, 'backup_dir', None):
+        why = backup_dir_problem(getattr(A, 'backup_dir', None), d)
+        if why:
+            die(f"--backup-dir refused: {why} — not updating")
+    if A.dry_run:
+        info("[dry-run] would check the free space for the database backup"
+             + (f" in {getattr(A, 'backup_dir', None)}" if getattr(A, 'backup_dir', None) else "") + (" (skipped: --no-db-backup)" if getattr(A, 'no_db_backup', False) else ""))
+        return None, None
+    db = _db_path(kind, d)
+    if not db:
+        die("the console database was not found (Docker volume redpot_console-data) — not updating")
+    bdir = getattr(A, 'backup_dir', None) or UPDATE_BACKUP_ROOT
+    sp = update_space(db, bdir)
+    banner("Space and time for the update backup")
+    print("\n".join("  " + x for x in _space_lines(sp, bdir, db)))
+    if getattr(A, 'no_db_backup', False):
+        if not sp["db_ok"]:
+            die(f"the database's disk has {_gib(sp['free_d'])} free; the update needs {_gib(sp['need_d'])} there even "
+                f"without a backup (new indexes and map history: {_gib(sp['G'])}, plus a reserve of "
+                f"{_gib(sp['reserve'])}). Free space first — not updating, nothing changed.")
+        _confirm_no_db_backup(sp)
+        return db, sp
+    if not sp["backup_ok"]:
+        short = (sp["need_same"] - sp["free_d"]) if sp["same"] else max(sp["need_b"] - sp["free_b"],
+                                                                        sp["need_d"] - sp["free_d"])
+        die(f"not enough free space for a safe update ({_gib(short)} short) — not updating, nothing changed. Options:\n"
+            f"    1) put the copy on another disk:  sudo ./install.sh update --backup-dir /mnt/bigdisk/redpot-backups\n"
+            f"       (absolute; that dir and every dir above it owned by root and not group/other-writable; no symlink;\n"
+            f"       a local file system; a redpot-update-<time> sub-directory 0700 is created in it)\n"
+            f"    2) free space on {'the disk' if sp['same'] else 'these disks'} (old update backups: "
+            f"{UPDATE_BACKUP_ROOT}; docker image prune)\n"
+            f"    3) last resort: --no-db-backup (typed confirmation; a damaged database could not be restored)")
+    return db, sp
+
+
+# Background work of the 1.0.2 console after an update from 1.0.0 / 1.0.1: the map history
+# rebuild walks every kept event once (store.Walk: 2000-row steps, each one short write transaction next to live
+# ingest). Measured on a 4.4 GB RAM test VM: 9.9M events / 3.4 GB in 38.9 min = ~4,200 events/s while the UI was being benchmarked;
+# the former model (S / 400 bytes per event at 50k events/s) said "about 3 min". Events come from the pre-update probe
+# (id span minus what the first purge deletes: the walk skips rows past retention), else from the size at the
+# measured ~340 bytes per stored event (ADMIN.md sizing). The upper bound is for a server that is busy meanwhile
+# (event bursts, a big dashboard, a small VPS): the walk then gets the database lock less often.
+REBUILD_RATE = 4000                 # events/s expected (test VM 4,240/s)
+REBUILD_WORST_RATE = 1500           # events/s for "up to"
+REBUILD_BYTES_PER_EVENT = 340       # test VM: 3.37 GB / 9.89M events; fewer bytes per event = more events = longer
+REBUILD_FIXED_S = 60                # start-up, index builds of small tables, last steps
+
+
+def rebuild_events(nbytes=None, probe=None, keep_days=None):
+    """Events the rebuild walks: the probe's id span minus the first purge's estimate for keep_days, else
+    nbytes / REBUILD_BYTES_PER_EVENT; None when neither is known."""
+    if isinstance(probe, dict) and type(probe.get("total")) is int:
+        old = (probe.get("old") or {}).get(keep_days) if keep_days is not None else None
+        return max(0, probe["total"] - (old if type(old) is int else 0))
+    if nbytes:
+        return int(nbytes / REBUILD_BYTES_PER_EVENT)
+    return None
+
+
+def rebuild_eta(events):
+    """(expected_s, upper_s) of the map history rebuild for `events` events."""
+    n = max(0, int(events or 0))
+    return REBUILD_FIXED_S + n / REBUILD_RATE, REBUILD_FIXED_S + n / REBUILD_WORST_RATE
+
+
+def _rebuild_minutes(nbytes):
+    """Expected rebuild minutes for an nbytes database (no probe): rebuild_eta at REBUILD_BYTES_PER_EVENT."""
+    return max(1, round(rebuild_eta(rebuild_events(nbytes))[0] / 60))
+
+
+def note_info_line(d, line):
+    """Append / replace the 'Last update:' line of INSTALL-INFO.txt (root only)."""
+    p = os.path.join(d, "INSTALL-INFO.txt")
+    if A.dry_run or not os.path.isfile(p) or os.path.islink(p):
+        return
+    txt = open(p).read()
+    txt = re.sub(r"(?m)^Last update: .*\n?", "", txt)
+    write_private(p, txt.rstrip("\n") + "\n" + line + "\n")
+
+
+# ----------------------------------------------------------------------------- update backups left behind (RC-65, L3)
+# A run that stops BEFORE it changed anything of the install (backup refused / timed out / failed, image download
+# failed, Ctrl-C during the copy) removes the backup directories it created itself: the install, the live database
+# included, is exactly as before, so such a backup is a duplicate and never the only good copy; left behind it only
+# eats the space the next attempt needs. Only the exact paths recorded when this run created them are removed (never
+# a directory of an earlier run, never through a symlink). A run that changed the install and rolled back KEEPS its
+# backup (the database copy is the only way back to the pre-update database) and prints what is left, where, how big,
+# and the command to remove it once the previous version runs as expected.
+BACKUP_MADE = []                              # dirs created by this run's backup_install, in creation order
+BACKUP_NAME_RE = r"\d{8}T\d{6}-(?:manager|sensor)-\d+\.\d+\.\d+(?:-hotfix\d+)?"
+
+
+def _tree_bytes(p):
+    """Bytes of the regular files under p (lstat, symlinks not followed)."""
+    n = 0
+    for top, dirs, files in os.walk(p, followlinks=False):
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(top, f))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                n += st.st_size
+    return n
+
+
+def _rm_cmd(paths):
+    return "sudo rm -rf " + " ".join(shlex.quote(x) for x in paths)
+
+
+def _discardable(p):
+    """p is a real directory (no symlink) that this run's backup created: under the update backup root, or a
+    redpot-update-<name> dir directly in --backup-dir."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or os.path.realpath(p) != os.path.normpath(p):
+        return False
+    root = os.path.realpath(UPDATE_BACKUP_ROOT)
+    if os.path.dirname(p) == root and re.fullmatch(BACKUP_NAME_RE, os.path.basename(p)):
+        return True
+    bd = getattr(A, "backup_dir", None)
+    return bool(bd) and os.path.dirname(p) == os.path.normpath(bd) and \
+        re.fullmatch("redpot-update-" + BACKUP_NAME_RE, os.path.basename(p)) is not None
+
+
+def discard_unused_backup():
+    """The update stopped before anything of the install changed: remove the backup dirs this run created (see
+    above). -> paths that could not be removed (printed with the command to remove them)."""
+    made, removed, left = list(BACKUP_MADE), [], []
+    BACKUP_MADE.clear()
+    if A.dry_run or not made:
+        return []
+    for p in reversed(made):
+        if not os.path.lexists(p):
+            continue
+        if _discardable(p):
+            shutil.rmtree(p, ignore_errors=True)
+        (left if os.path.lexists(p) else removed).append(p)
+    if removed:
+        info(f"Removed the backup this attempt created ({', '.join(reversed(removed))}): nothing of the install was "
+             f"changed, so it is not needed. The next attempt makes a new one.")
+    if left:
+        warn(f"could not remove the backup this attempt created: {', '.join(left)} — nothing of the install was "
+             f"changed, so it is not needed. Remove it with: {_rm_cmd(left)}")
+    return left
+
+
+def stale_backups():
+    """Update backup dirs of an earlier attempt that never finished its backup (no meta.json: the run was killed or
+    an older installer left it): not usable for a rollback. -> [(path, bytes)]. Read-only."""
+    root = UPDATE_BACKUP_ROOT
+    if not os.path.isdir(root) or os.path.islink(root):
+        return []
+    out = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    for n in names:
+        p = os.path.join(root, n)
+        if not re.fullmatch(BACKUP_NAME_RE, n) or os.path.islink(p) or not os.path.isdir(p):
+            continue
+        if not os.path.lexists(os.path.join(p, "meta.json")):
+            out.append((p, _tree_bytes(p)))
+    return out
+
+
+def _note_stale_backups():
+    st = stale_backups()
+    if st:
+        warn("an earlier update attempt left " + ("an incomplete backup" if len(st) == 1 else f"{len(st)} incomplete "
+             "backups") + " (no meta.json; not usable for a rollback): "
+             + ", ".join(f"{p} ({_gib(n)})" for p, n in st) + f". Not removed automatically; to free the space: "
+             + _rm_cmd([p for p, _n in st]))
+
+
+def kept_backup_text(b, copy, cur):
+    """After a rollback: what the update left on disk, where, how big, and how to remove it later."""
+    if A.dry_run or not b:
+        return ""
+    paths = [b]
+    if copy and not copy.startswith(b + os.sep):
+        paths.append(os.path.dirname(copy))
+    sizes = ", ".join(f"{p} {_gib(_tree_bytes(p))}" for p in paths if os.path.isdir(p))
+    keep = ("the database copy is the only way back to the pre-update database, see the manual full rollback in "
+            "docs/INSTALL.md; " if copy else "")
+    return (f" Left on disk: {sizes}. Keep it until {cur} runs as expected ({keep}not removed automatically); then "
+            f"remove it with: {_rm_cmd(paths)}")
+
+
+def backup_install(kind, d, cur, db=None, sp=None):
     """Before anything else: a consistent copy of the database (sqlite online backup API — never cp of a live WAL
     database) and of every file the update rewrites, with each file's owner and mode (meta.json), in
     /var/backups/redpot/<time>-<kind>-<version>/ (root 0700, files 0600)."""
@@ -4324,6 +5005,7 @@ def backup_install(kind, d, cur):
         return b
     _backup_root()
     os.makedirs(b, mode=0o700)
+    BACKUP_MADE.append(b)                         # RC-65: removed again if the run stops before any change
     os.chmod(b, 0o700)
     meta = {}
     for key, src in files:
@@ -4334,27 +5016,246 @@ def backup_install(kind, d, cur):
             meta[key] = {"path": src, "uid": st.st_uid, "gid": st.st_gid, "mode": stat.S_IMODE(st.st_mode)}
         elif not os.path.lexists(src):
             meta[key] = {"path": src, "absent": True}
-    db = _db_path(kind, d)
+    db = db or _db_path(kind, d)
+    no_db = bool(getattr(A, "no_db_backup", False))
     if kind == "manager":
         if not db:
-            die(f"the console database was not found (Docker volume redpot_console-data) — not updating. Backup of the "
-                f"files so far: {b}")
-        import sqlite3
-        dst = os.path.join(b, "rpot.db")
-        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
-        src_c, dst_c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30), sqlite3.connect(dst)
-        try:
-            src_c.backup(dst_c)
-            ok = dst_c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-        finally:
-            src_c.close()
-            dst_c.close()
-        if not ok:
-            die(f"the database backup in {b} failed its integrity check — not updating")
+            die("the console database was not found (Docker volume redpot_console-data) — not updating")
+        meta["db_backup"] = not no_db
+        meta["db_backup_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        if not no_db:
+            ddir = b
+            if getattr(A, "backup_dir", None):
+                why = backup_dir_problem(getattr(A, 'backup_dir', None), d)          # again, right before root writes there
+                if why:
+                    die(f"--backup-dir refused: {why} — not updating")
+                ddir = os.path.join(getattr(A, 'backup_dir', None), "redpot-update-" + os.path.basename(b))
+                os.mkdir(ddir, 0o700)                              # new: an existing entry (or a link) fails here
+                BACKUP_MADE.append(ddir)
+                os.chmod(ddir, 0o700)
+            dst = os.path.join(ddir, "rpot.db")
+            meta["db_copy"] = dst
+            copy_database(db, dst, b, helper_image(d))
     write_private(os.path.join(b, "meta.json"), json.dumps(meta, indent=1))
-    info(f"Backup: {b}" + (" (database + configuration)" if kind == "manager" else " (configuration)"))
+    info(f"Backup: {b}" + ((" (configuration only — NO database copy, --no-db-backup)" if no_db else
+                            f" (database + configuration{'; database copy: ' + meta['db_copy'] if meta.get('db_copy') and not meta['db_copy'].startswith(b + os.sep) else ''})")
+                           if kind == "manager" else " (configuration)"))
     return b
+
+
+# The console database is written by uid 10001 (the console container). Root never opens it: every helper that reads
+# rpot.db (update backup + quick_check, first-purge preview, oldest event) runs in a throwaway container of the
+# installed ReD-Pot image as uid/gid 10001: no network, read-only root, no capabilities, no-new-privileges, small pid /
+# memory limits, only the console volume (and for the backup a fresh 10001-owned output dir) mounted. A host child
+# that drops to 10001 cannot be used: /var/lib/docker is 0710 root, and SQLite resolves every path component.
+# Inside, _CHILD_PRELUDE.open_db re-checks the files on the fd (O_NOFOLLOW, fstat: regular, one link, owner 10001),
+# refuses to run as root, and after SQLite opened the path compares device + inode with that fd (a swap in between
+# is refused). The host-side lstat checks (db_file_problem) stay as an early, readable refusal.
+HELPER_VOLUME = "redpot_console-data"
+HELPER_DB = "/var/lib/rpot/rpot.db"
+HELPER_OUT = "/out"
+_CHILD_PRELUDE = r'''
+import json, os, sqlite3, stat, sys, urllib.parse
+UID = %d
+
+
+def refuse(why):
+    sys.stderr.write("refused: " + why + "\n")
+    sys.exit(3)
+
+
+def check_st(p, st):
+    if not stat.S_ISREG(st.st_mode):
+        refuse(p + " is not a regular file")
+    if st.st_nlink != 1:
+        refuse(p + " has %%d hard links" %% st.st_nlink)
+    if st.st_uid != UID:
+        refuse(p + " is owned by uid %%d" %% st.st_uid)
+
+
+def open_db(path):
+    if os.geteuid() == 0 or os.getegid() == 0:
+        refuse("the database helper does not run as root")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    st = os.fstat(fd)
+    check_st(path, st)
+    for ext in ("-wal", "-shm"):
+        try:
+            check_st(path + ext, os.lstat(path + ext))
+        except FileNotFoundError:
+            pass
+    c = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True, timeout=30)
+    c.execute("PRAGMA trusted_schema=OFF")
+    c.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    now = os.lstat(path)
+    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(now.st_mode):
+        refuse(path + " changed while it was opened")
+    return c, fd
+''' % DECOY_UID
+
+_BACKUP_CHILD = r'''
+src, dst = sys.argv[1], sys.argv[2]
+s, _fd = open_db(src)
+os.close(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+d = sqlite3.connect(dst)
+d.execute("PRAGMA trusted_schema=OFF")
+s.backup(d)
+s.close()
+print("copied", flush=True)
+budget = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+size = os.path.getsize(dst)
+mm = d.execute("PRAGMA mmap_size=%d" % size).fetchone()[0] or 0     # kernel read-around: far fewer random reads
+start = 0 if budget >= size else (mm if size > mm and budget >= size - mm else size)
+if start < size:                       # the part outside the mmap window (or all of it) into the page cache, in order
+    with open(dst, "rb", buffering=0) as f:
+        f.seek(start)
+        while f.read(1 << 22):
+            pass
+print("checking", mm, start, flush=True)
+r = d.execute("PRAGMA quick_check").fetchone()[0]
+d.close()
+print("ok" if r == "ok" else "bad")
+'''
+
+
+def helper_image(d):
+    """The installed ReD-Pot image of an install (its first rpot:X.Y.Z[-hotfixN] compose tag), or None."""
+    return next((t for t in installed_images(d) if re.fullmatch(IMAGE_TAG_RE, t)), None)
+
+
+def helper_argv(image, name, code, args, out_dir=None, memory="256m"):
+    if not image or not re.fullmatch(IMAGE_TAG_RE, image):
+        raise ValueError(f"not a ReD-Pot image: {image!r}")
+    return ["docker", "run", "--rm", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", memory,
+            "--user", f"{DECOY_UID}:{DECOY_UID}", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m",
+            "-v", f"{HELPER_VOLUME}:/var/lib/rpot", *(["-v", f"{out_dir}:{HELPER_OUT}"] if out_dir else []),
+            "--entrypoint", "python", image, "-I", "-c", code, *args]
+
+
+HEARTBEAT_S = 30                       # a progress line at least this often during a long helper step
+
+
+def run_streaming(argv, timeout, heartbeat=None, on_timeout=None, every=None):
+    """Run argv, collecting stdout lines as they come. heartbeat(elapsed_s, lines_so_far) every `every` seconds (the
+    operator sees the step is alive). After `timeout` s: on_timeout() (e.g. docker rm -f), kill, TimeoutExpired.
+    -> CompletedProcess(stdout = all lines, stderr capped)."""
+    import threading
+    every = every or HEARTBEAT_S
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                         errors="replace")
+    out, err = [], []
+
+    def pump(f, acc, cap):
+        size = 0
+        for line in f:
+            if size < cap:
+                acc.append(line)
+                size += len(line)
+    th = [threading.Thread(target=pump, args=(p.stdout, out, 1 << 20), daemon=True),
+          threading.Thread(target=pump, args=(p.stderr, err, 64 << 10), daemon=True)]
+    for t in th:
+        t.start()
+    t0 = time.monotonic()
+    nxt = t0 + every
+    while True:
+        try:
+            p.wait(timeout=max(0.05, min(2.0, nxt - time.monotonic(), t0 + timeout - time.monotonic())))
+            break
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            if now - t0 >= timeout:
+                if on_timeout:
+                    on_timeout()
+                p.kill()
+                p.wait()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if heartbeat and now >= nxt:
+                heartbeat(now - t0, list(out))
+                nxt += every
+    for t in th:
+        t.join(5)
+    return subprocess.CompletedProcess(argv, p.returncode, "".join(out), "".join(err))
+
+
+def db_helper(image, code, args, timeout, out_dir=None, memory="256m", heartbeat=None):
+    """Run `code` (with _CHILD_PRELUDE) in the throwaway helper container. -> CompletedProcess. On a timeout the
+    container is removed and TimeoutExpired raised; ValueError for a non-ReD-Pot image. heartbeat: see
+    run_streaming."""
+    name = "redpot-dbhelper-" + secrets.token_hex(6)
+    argv = helper_argv(image, name, _CHILD_PRELUDE + code, args, out_dir, memory)
+    return run_streaming(argv, timeout, heartbeat, on_timeout=lambda: subprocess.run(
+        ["docker", "rm", "-f", name], capture_output=True, text=True, timeout=60))
+
+
+def copy_database(db, dst, b, image):
+    """Consistent copy (sqlite online backup API on a read-only connection, never cp of a live WAL database) +
+    quick_check, by the 10001 helper container with a size-based time limit. It writes into a fresh 10001-owned 0700
+    dir next to dst (inside the root 0700 backup dir, so nothing else as 10001 can reach it); root then checks the
+    result on its fd (regular, one link, owner 10001), makes it root 0600 and moves it to dst."""
+    if os.path.lexists(dst):
+        die(f"{dst} already exists — not updating")
+    tmp = os.path.join(os.path.dirname(dst), ".db-copy-" + secrets.token_hex(4))
+    os.mkdir(tmp, 0o700)
+    try:
+        if os.geteuid() == 0:
+            os.chown(tmp, DECOY_UID, DECOY_UID, follow_symlinks=False)
+        size = db_bytes(db)
+        mem = check_memory(size)
+        limit = backup_timeout(size, mem)
+        cp_eta, ck_eta = backup_eta(size, mem)
+        t0 = time.monotonic()
+        info(f"Copying the database ({_gib(size)}; copy ≈ {_mins(cp_eta)}, check ≈ {_mins(ck_eta)}, limit "
+             f"{_mins(limit)}). The console keeps running.")
+        phase = {"copied_at": None}
+
+        def beat(elapsed, lines):
+            if "copied\n" in lines and phase["copied_at"] is None:
+                phase["copied_at"] = elapsed
+                info(f"{DIM}… copy done in {_mins(elapsed)}; now checking it (PRAGMA quick_check, ≈ {_mins(ck_eta)}){RST}")
+            if phase["copied_at"] is None:
+                try:
+                    done = os.lstat(os.path.join(tmp, "rpot.db")).st_size
+                except OSError:
+                    done = 0
+                info(f"{DIM}… copying the database: {_gib(done)} of {_gib(size)}, {_mins(elapsed)} elapsed "
+                     f"(≈ {_mins(cp_eta)} expected){RST}")
+            else:
+                info(f"{DIM}… checking the copy: {_mins(elapsed - phase['copied_at'])} of ≈ {_mins(ck_eta)} "
+                     f"(limit for copy + check {_mins(limit)}); the console keeps running{RST}")
+        try:
+            r = db_helper(image, _BACKUP_CHILD,
+                          [HELPER_DB, HELPER_OUT + "/rpot.db", str(max(0, mem - HELPER_OVERHEAD))], limit, out_dir=tmp,
+                          memory=f"{mem // MIB}m", heartbeat=beat)
+        except subprocess.TimeoutExpired:
+            die(f"the database backup did not finish within {_mins(limit)} (size-based limit) — not updating, nothing "
+                f"of the install changed")
+        except (OSError, ValueError) as e:
+            die(f"the database backup could not start ({_clean_text(str(e))[:160]}) — not updating, nothing of the "
+                f"install changed")
+        if r.returncode != 0 or r.stdout.strip().splitlines()[-1:] != ["ok"]:
+            why = _clean_text((r.stderr or "").strip().splitlines()[-1] if (r.stderr or "").strip() else "quick_check")
+            die(f"the database backup failed ({why[:200]}) — not updating, nothing of the install changed")
+        src = os.path.join(tmp, "rpot.db")
+        try:
+            fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            die(f"the database copy is missing or not a plain file ({e.strerror}) — not updating")
+        try:
+            st = os.fstat(fd)
+            want = DECOY_UID if os.geteuid() == 0 else os.geteuid()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != want:
+                die(f"the database copy is not a single regular file of uid {want} — not updating")
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        os.rename(src, dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    info(f"{DIM}database copy + check: {_mins(time.monotonic() - t0)}{RST}")
+    return time.monotonic() - t0
 
 
 def _update_manager(d):
@@ -4395,6 +5296,7 @@ def _update_sensor(d, cur):
     p = os.path.join(d, "docker-compose.yml")
     txt = open(p).read()
     new = re.sub(rf"(?m)^(\s*image:\s*)rpot:{re.escape(cur)}(?:-hotfix\d+)?\s*$", lambda m: m.group(1) + IMAGE, txt)
+    new = sensor_update_floodgate(d, new)         # flood limits of conf/floodgate.json (none set: text unchanged)
     if A.dry_run:
         info(f"[dry-run] would set image {IMAGE} in {p}")
     else:
@@ -4442,6 +5344,8 @@ def _rollback(kind, d, b, cur, new_fw):
         return [f"the backup {b} cannot be read ({e})"]
     allowed = dict(_update_files(kind, d))
     for key, m in meta.items():
+        if key in META_INFO_KEYS:                  # what the backup holds (db_backup / db_copy): never restored here
+            continue
         if not isinstance(m, dict) or allowed.get(key) != m.get("path"):
             bad.append(f"meta.json entry {key!r} is not one of this install's files — skipped")
             continue
@@ -4449,6 +5353,14 @@ def _rollback(kind, d, b, cur, new_fw):
             _restore_file(key, m, b)
         except (OSError, KeyError) as e:
             bad.append(f"could not restore {m.get('path', key)}: {e}")
+    if new_fw:
+        # RC-98: older scripts hook REDPOT-TTL from mangle OUTPUT only and cannot delete a chain that POSTROUTING
+        # still jumps to (their apply would then skip TTL 128): take these jumps out before the old script runs
+        for g in ("", "-B"):
+            for _ in range(20):
+                if run(["iptables", "-t", "mangle", "-D", "POSTROUTING", "-j", "REDPOT-TTL" + g],
+                       check=False, quiet=True).returncode != 0:
+                    break
     run(["systemctl", "daemon-reload"], check=False)
     if run(["systemctl", "restart", unit], check=False).returncode != 0:
         bad.append(f"systemctl restart {unit} failed (see: journalctl -u {unit})")
@@ -4598,6 +5510,7 @@ def update():
     keeping persona, baits, admin token, enrolled sensors and the database. Backup first; on any failure the
     previous image, configuration, unit and firewall come back."""
     global EXECUTING
+    LAST_PROBE.clear()
     kind, d = _detect_install()
     _resume_interrupted(kind, d)                   # R3-L5: a half-done update is rolled back before anything else
     cur = installed_version(d)
@@ -4616,6 +5529,9 @@ def update():
     info(f"{d}: persona, baits, admin token, " + ("enrolled sensors and the database" if kind == "manager"
                                                      else "enrollment") + " are kept. A backup is made first; if the "
          "update fails, the previous version is restored.")
+    _note_stale_backups()                          # RC-65: incomplete backups of earlier attempts (never removed here)
+    db, sp = update_precheck(kind, d)              # space / --backup-dir / --no-db-backup: before the prompt
+    keep_days = choose_update_retention(kind, d, cur, db)   # D-242: first-purge preview + event retention
     if not ask_yes("Update now?", True, flag=True if A.yes else None):
         die("cancelled — nothing changed")
     old_imgs = installed_images(d)
@@ -4623,6 +5539,7 @@ def update():
     hot = hotfix_images(old_imgs)
     if hot:
         info(f"The hotfix {', '.join(hot)} on this {kind} is superseded by {VERSION} (its fixes are part of it).")
+    info(f"{DIM}Checking the installed image(s) {', '.join(old_imgs)} (needed for a rollback)…{RST}")
     for t in old_imgs:
         if not A.dry_run and run(["docker", "image", "inspect", t], check=False, capture=True).returncode != 0:
             die(f"the running image {t} is not on this host, so a failed update could not be rolled back — "
@@ -4631,9 +5548,17 @@ def update():
     if ed != EDITION:
         die(f"the installed image {old_img} is the {ed or 'unknown'} edition, this installer is the {EDITION} edition — "
             f"not updating (use the installer of the installed edition)")
-    b = backup_install(kind, d, cur)               # Ctrl-C up to here: nothing of the install has changed
-    ensure_docker()
-    ensure_image()                                 # pull + verify (src_hash label), or a local build
+    BACKUP_MADE.clear()
+    try:                                           # Ctrl-C / a failure up to here: nothing of the install has changed
+        b = backup_install(kind, d, cur, db, sp)
+        no_db = kind == "manager" and bool(getattr(A, 'no_db_backup', False))
+        copy = _db_copy_of(b)
+        ensure_docker()
+        ensure_image()                             # pull by release digest + label, or a local build
+    except BaseException:
+        discard_unused_backup()                    # RC-65 L3: this run's backup is a duplicate of the unchanged install
+        raise
+    BACKUP_MADE.clear()                            # from here on the backup is needed (rollback): never removed
     p = os.path.join(d, FIREWALL)
     out, err = sys.stdout, sys.stderr
     with uninterruptible():                        # like set-access: no Ctrl-C / SIGHUP halfway
@@ -4642,9 +5567,14 @@ def update():
         if not A.dry_run:
             write_private(_marker(kind), json.dumps({"from": cur, "to": VERSION, "backup": b, "dir": d,
                                                      "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                     **({"db_backup": not no_db, "db_copy": copy}
+                                                        if kind == "manager" else {}),
                                                      "seen": {k: [h] for k, h in _file_hashes(kind, d).items()}}))
         ok, why = False, ""
         try:
+            if keep_days is not None:              # before the new console starts: its first purge uses it
+                write_update_retention(d, keep_days)
+                _marker_seen(kind, d)
             ok = _update_manager(d) if kind == "manager" else _update_sensor(d, cur)
         except SystemExit:
             ok = False
@@ -4658,24 +5588,135 @@ def update():
                 os.remove(_marker(kind))           # incomplete: the marker stays, the next run retries the rollback
             if bad:
                 die(f"ROLLBACK INCOMPLETE — this host needs attention: " + "; ".join(bad)
-                    + f". Everything from before the update is in {b} (database: rpot.db, made with the sqlite backup "
-                      f"API; owners and modes in meta.json). Fix the cause, then run sudo ./install.sh update again: it "
+                    + f". The configuration from before the update is in {b} (owners and modes in meta.json"
+                    + (f"; database copy made with the sqlite backup API: {copy}" if copy else
+                       "; NO database copy: --no-db-backup" if no_db else "")
+                    + f"). Fix the cause, then run sudo ./install.sh update again: it "
                       f"retries the rollback first. By hand: copy the files back (same owner and mode), then sudo "
                       f"systemctl restart {_unit_name(kind)}.")
             back = ", ".join(old_imgs)             # U-2: the images really restored (e.g. rpot:1.0.0-hotfix1, rpot:1.0.0)
             die(f"the update failed and was ROLLED BACK: {kind} runs {cur} again (image{'s' if len(old_imgs) > 1 else ''} "
                 f"{back}) with its previous "
-                f"configuration, unit and firewall rules. The database was not touched by the failed update; the "
-                f"backup made before it stays in {b}.")
+                f"configuration, unit and firewall rules. " + _db_after_rollback_text(kind, cur, b, copy, no_db))
         if not A.dry_run:
             os.remove(_marker(kind))
         sys.stdout, sys.stderr = out, err
     if kind == "manager":
         refresh_info(d, {"Version": VERSION})
+        if no_db:
+            note_info_line(d, f"Last update: without database backup ({time.strftime('%Y-%m-%d %H:%M:%S')})")
     banner(f"ReD-Pot {kind} updated to {VERSION}")
-    info(f"Backup of the previous version: {b} (delete it when you no longer need it).")
-    info(f"{DIM}The previous image(s) {', '.join(old_imgs)} are kept for now; remove them later with: sudo docker image rm "
-         f"{' '.join(old_imgs)}{RST}\n")
+    info(f"Backup of the previous version: {b} (delete it when you no longer need it)."
+         + (f" Database copy: {copy}." if copy and not copy.startswith(b + os.sep) else ""))
+    if no_db:
+        warn("this update ran WITHOUT a database backup (--no-db-backup); recorded in meta.json, INSTALL-INFO.txt")
+    if kind == "manager":
+        for line in _after_update_lines(d, cur, db, sp, LAST_PROBE.get("events"), keep_days):
+            info(line)
+    prev = [t for t in with_registry_twins(old_imgs) if t not in (IMAGE, REGISTRY_IMAGE)] or old_imgs
+    info(f"{DIM}The previous image(s) {', '.join(prev)} are kept for now; remove them later with: sudo docker image rm "
+         f"{' '.join(prev)}{RST}\n")
+
+
+def show_version():
+    """sudo ./install.sh version (F3): this installer's version and the version of every install found. Read-only;
+    works without root as far as the install files are readable."""
+    print(f"ReD-Pot installer {VERSION} ({EDITION} edition)")
+    found = False
+    for d in ([A.dir] if A.dir else list(INSTALL_DIRS)):
+        comp = os.path.join(d, "docker-compose.yml")
+        if not os.path.lexists(comp):
+            continue
+        found = True
+        kind = "manager" if os.path.lexists(os.path.join(d, "rpot.json")) else "sensor"
+        try:
+            tags = installed_images(d)
+        except OSError:
+            print(f"  {kind} in {d}: cannot read {comp} (run with sudo)")
+            continue
+        cur = installed_version(d)
+        hot = [t for t in tags if re.fullmatch(r"rpot:\d+\.\d+\.\d+-hotfix\d+", t)]
+        line = f"  {kind} in {d}: " + (cur or "unknown (" + (", ".join(tags[:4]) or "no image") + ")")
+        if cur and hot:
+            line += f" (hotfix image {', '.join(hot)})"
+        if cur and cur != VERSION:
+            line += (" — update with: sudo ./install.sh update" if (cur, VERSION) in UPDATE_COMPAT
+                     else f" — this installer cannot update it in place")
+        elif cur == VERSION:
+            line += " — up to date"
+        print(line)
+    if not found:
+        print("  no ReD-Pot install found" + ("" if A.dir else " (use --dir if installed elsewhere)"))
+
+
+def _vtuple(v):
+    try:
+        return tuple(int(x) for x in str(v).split("-")[0].split("."))
+    except ValueError:
+        return (0,)
+
+
+def _db_copy_of(b):
+    """meta.json "db_copy" of a backup (None: no copy / dry-run)."""
+    try:
+        with open(os.path.join(b, "meta.json")) as f:
+            v = json.load(f).get("db_copy")
+        return v if isinstance(v, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _db_after_rollback_text(kind, cur, b, copy, no_db):
+    return _db_after_rollback_head(kind, cur, b, copy, no_db) + kept_backup_text(b, copy, cur)
+
+
+def _db_after_rollback_head(kind, cur, b, copy, no_db):
+    if kind != "manager":
+        return f"The backup made before it stays in {b}."
+    if _vtuple(VERSION) >= (1, 0, 2) and _vtuple(cur) < (1, 0, 2):
+        txt = (f"The database stays as {VERSION} left it ({cur} runs on it; {VERSION} only added tables and "
+               f"indexes). ")
+    else:
+        txt = "The database was not touched by the failed update. "
+    if copy:
+        return txt + f"The backup made before it stays in {b} (database copy: {copy})."
+    if no_db:
+        return txt + f"There is NO database copy (--no-db-backup); the configuration backup is in {b}."
+    return txt + f"The backup made before it stays in {b}."
+
+
+REBUILD_LOG_HINT = "sudo docker compose -p redpot logs console | grep 'history rebuild'"
+
+
+def rebuild_text(nbytes=None, probe=None, keep_days=None):
+    """The after-update line on the map history rebuild: expected time with its upper bound, how to follow it."""
+    n = rebuild_events(nbytes, probe, keep_days)
+    if n is None:
+        head = "The console is indexing and rebuilding its map history in the background"
+    else:
+        exp, up = rebuild_eta(n)
+        mins = (lambda sec: "1 min" if sec < 90 else _mins(sec))
+        head = ("The console is indexing and rebuilding its map history in the background: "
+                + (f"{_approx(n)} events, " if n else "") + f"about {mins(exp)}"
+                + (f" (up to {mins(up)} while the server is busy)" if up - exp >= 120 else ""))
+    return (head + ". Ingest and the first pages work meanwhile; maps and counters for older ranges fill in as it "
+            f"proceeds. Progress: the banner in the web UI (how far back it is complete, time left) or every 5 min "
+            f"in the console log: {REBUILD_LOG_HINT}")
+
+
+def _after_update_lines(d, cur, db, sp, probe=None, keep_days=None):
+    """After an update from 1.0.0 / 1.0.1 to 1.0.2+: the console's background work and the first purge."""
+    if not (_vtuple(VERSION) >= (1, 0, 2) and _vtuple(cur) < (1, 0, 2)):
+        return []
+    out = [rebuild_text(sp["S"] if sp else None, probe, keep_days)]
+    try:
+        pol, _bad = CFGM.retention_policy(_read_cfg(d))
+    except SystemExit:
+        return out
+    out.append(f"Retention: events {pol['events']} d, alert records {pol['alerts']} d, incidents / hosts "
+               f"{pol['incidents']} d (change events: sudo ./install.sh retention --events-days N). Events older than "
+               f"{pol['events']} days are deleted in the background, starting about 5 min after the console started.")
+    return out
 
 
 def reset_token():
@@ -4740,6 +5781,637 @@ def urllib_host(url):
     return url.split("://", 1)[-1].rsplit(":", 1)[0].strip("[]")
 
 
+# ----------------------------------------------------------------------------- operator settings (CE 1.0.2)
+# install.sh retention | noise | decoy-limits. Values live in rpot.json (manager) and conf/floodgate.json (remote decoy
+# host); bounds and readers are rpot/common/config.py and rpot/common/floodgate.py, loaded by path (stdlib only; the
+# installer never imports the rpot package). rpot.json keeps its owner and mode (the console, uid 10001, reads it).
+def _load_common(name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(f"redpot_{name}", os.path.join(REPO, "rpot", "common", f"{name}.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+CFGM = _load_common("config")
+FGM = _load_common("floodgate")
+CFG_MAX = 16 << 20                       # rpot.json read cap (it holds persona, baits and tokens)
+ENTERPRISE_RETENTION = ("per-type retention (alert records, incidents, hosts) is a ReD-Pot Enterprise feature; the "
+                        "Community Edition keeps alert records {a} days and incidents / hosts {i} days. Only "
+                        "--events-days N ({lo}..{hi}) can be set here")
+
+
+def _read_regular(p, cap):
+    """Bytes of a regular file opened without following a link, at most cap bytes (more = OSError)."""
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{p} is not a regular file")
+        data = b""
+        while len(data) <= cap:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > cap:
+            raise OSError(f"{p} is larger than {cap} bytes")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _settings_install(purpose):
+    """The manager install a settings command changes: complete, schema 2, no unfinished update, and running this
+    installer's version (an older install is updated first: its console would not know the setting)."""
+    d = A.dir or "/opt/redpot/manager"
+    p = os.path.join(d, "rpot.json")
+    if not os.path.lexists(p):
+        die(f"no ReD-Pot manager found in {d} (pass --dir if it is installed elsewhere). {purpose} is a manager "
+            f"setting" + ("; decoy-limits also works on a remote decoy host" if purpose != "decoy-limits" else ""))
+    marker_guard("manager")
+    cur = installed_version(d)
+    if cur != VERSION:
+        die(f"this manager runs {cur or 'an unknown version'}; {purpose} needs {VERSION}. Run sudo ./install.sh "
+            f"update first.")
+    return d, _read_cfg(d)
+
+
+def _read_cfg(d):
+    p = os.path.join(d, "rpot.json")
+    try:
+        cfg = json.loads(_read_regular(p, CFG_MAX).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        die(f"{p} is not readable ({type(e).__name__}: {str(e)[:120]}) — nothing changed")
+    if not isinstance(cfg, dict) or cfg.get("version") != 2 or not isinstance(cfg.get("console"), dict):
+        die(f"{p} is not a ReD-Pot rpot.json (schema 2) — nothing changed")
+    return cfg
+
+
+def _write_cfg(d, cfg):
+    """rpot.json, atomically, with its owner and mode kept (no link followed)."""
+    p = os.path.join(d, "rpot.json")
+    if A.dry_run:
+        info(f"[dry-run] would write {p}")
+        return
+    st = os.lstat(p)
+    write_private(p, json.dumps(cfg, indent=1) + "\n", stat.S_IMODE(st.st_mode), owner=(st.st_uid, st.st_gid))
+
+
+def _restart_console(d):
+    """The console reads rpot.json at start: restart its container only (decoys keep running)."""
+    if A.dry_run or _test_ifaces() is not None:
+        info("[dry-run] would restart the console container" if A.dry_run else "console restart skipped (test)")
+        return True
+    r = run(f"cd {shlex.quote(d)} && docker compose -p redpot restart console", check=False, capture=True)
+    if r.returncode != 0:
+        warn("the console container did not restart (is redpot.service running?): the setting takes effect at its "
+             "next start")
+        return False
+    try:
+        stt = load_state(d)
+        ok = wait_https(stt["mgmt_ip"], int(stt["ports"]["ui"]), UPDATE_WAIT)
+    except (OSError, ValueError, KeyError, TypeError):
+        ok = True                                  # no state file to check against: the restart itself succeeded
+    if not ok:
+        warn("the console did not answer within 90 s after the restart (see: sudo docker compose -p redpot logs "
+             "console)")
+    return ok
+
+
+def _digits(flag, text, lo, hi):
+    t = "" if text is None else str(text)
+    if not (1 <= len(t) <= 6 and t.isascii() and t.isdigit()) or not lo <= int(t) <= hi:
+        die(f"{flag} {t[:20]!r}: a whole number in {lo}..{hi} — nothing changed")
+    return int(t)
+
+
+TS_RE = r"\d{4}-\d\d-\d\d[T ][0-9:.+\-Z]{0,30}"     # a stored event time as printed to root's terminal
+
+
+def _ts_or_none(v):
+    """A DB-derived timestamp, only when it is a plain ISO time (no control / escape characters can pass)."""
+    return v if isinstance(v, str) and re.fullmatch(TS_RE, v, re.ASCII) else None
+
+
+_OLDEST_CHILD = r'''
+c, _fd = open_db(sys.argv[1])
+v = c.execute("SELECT MIN(ts) FROM events").fetchone()[0]
+print(v if isinstance(v, str) and len(v) <= 40 else "")
+'''
+
+
+def _oldest_event(db, image, timeout=30):
+    """ISO time of the oldest stored event (MIN on the ts index; helper container, time limit) or None."""
+    if not db or not image:
+        return None
+    try:
+        r = db_helper(image, _OLDEST_CHILD, [HELPER_DB], timeout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return _ts_or_none((r.stdout or "").strip()) if r.returncode == 0 else None
+
+
+def _purge_preview(db, days, image=None):
+    """One line: what the first purge after this change / update removes (from the oldest stored event)."""
+    old = _oldest_event(db, image)
+    if not old:
+        return f"Events older than {days} days are deleted by the console in the background (first run ~5 min after start)."
+    try:
+        t0 = time.mktime(time.strptime(old[:19].replace(" ", "T"), "%Y-%m-%dT%H:%M:%S")) - time.timezone
+        age = max(0, int((time.time() - t0) // 86400))
+    except (ValueError, OverflowError):
+        age = None
+    if age is not None and age <= days:
+        return f"The oldest stored event is {age} days old: nothing is older than {days} days yet."
+    return (f"The oldest stored event is from {old[:10]} ({age} days old): events older than {days} days are deleted "
+            f"by the console in the background, starting ~5 min after it starts, in small steps (ingest continues).")
+
+
+def retention_mode():
+    """sudo ./install.sh retention                        show
+       sudo ./install.sh retention --events-days N [--yes]   events kept N days (3..90)
+       sudo ./install.sh retention --resume [--yes]          resume a purge paused by the clock-jump guard"""
+    lo, hi, default = CFGM.RETENTION_EVENTS
+    if A.target:
+        die(f"unexpected argument: {_clean_text(A.target)[:40]} (retention [--events-days N] [--resume])")
+    d, cfg = _settings_install("retention")
+    pol, bad = CFGM.retention_policy(cfg)
+    for b in bad:
+        warn(f"rpot.json {b}")
+    ret = cfg["console"].get("retention") if isinstance(cfg["console"].get("retention"), dict) else {}
+    src = "set" if isinstance(ret.get("events"), int) or "retention_days" in cfg["console"] else "default"
+    if A.events_days is None and not A.resume:
+        banner("Retention (Community Edition)")
+        print(f"  events            {pol['events']:>4} days  ({src}; default {default}, allowed {lo}..{hi}: "
+              f"--events-days N)")
+        print(f"  alert records     {pol['alerts']:>4} days  (fixed)")
+        print(f"  incidents, hosts  {pol['incidents']:>4} days  (fixed; L1-L2 incidents nobody touched follow events)")
+        info(f"{DIM}Per-type retention and the disk guard are ReD-Pot Enterprise features.{RST}")
+        return
+    new = dict(ret)
+    for k in list(new):
+        if k not in ("events", "resume"):
+            new.pop(k)                             # CE keeps only these two keys (others were ignored anyway)
+    lines = []
+    if A.events_days is not None:
+        n = _digits("--events-days", A.events_days, lo, hi)
+        new["events"] = n
+        lines.append(f"events retention {pol['events']} → {BOLD}{n}{RST} days")
+        if n < pol["events"]:
+            lines.append(_purge_preview(_db_path("manager", d), n, helper_image(d)))
+    if A.resume:
+        new["resume"] = int(time.time())
+        lines.append("resume the purge (if the console paused it after a clock jump)")
+    banner("Change retention")
+    print("\n".join("  " + x for x in lines))
+    if not ask_yes("Apply? The console restarts (a few seconds; decoys keep running and retry).", True,
+                   flag=True if A.yes else None):
+        die("cancelled — nothing changed")
+    cfg["console"]["retention"] = new
+    cfg["console"].pop("retention_days", None)     # the old single key is replaced by retention.events
+    _write_cfg(d, cfg)
+    _restart_console(d)
+    info(f"Saved in {d}/rpot.json (console.retention); kept by update.")
+
+
+def noise_mode():
+    """sudo ./install.sh noise                                       show
+       sudo ./install.sh noise [--on|--off] [--max-level 1-2] [--sample N] [--sources N] [--alert-level 3-5] [--yes]"""
+    if A.target:
+        die(f"unexpected argument: {_clean_text(A.target)[:40]} (noise [--on|--off] [--max-level N] [--sample N] "
+            f"[--sources N] [--alert-level N])")
+    if A.noise_on and A.noise_off:
+        die("--on and --off together — choose one")
+    d, cfg = _settings_install("noise")
+    cur, bad = CFGM.noise_config(cfg)
+    lvl, bad2 = CFGM.public_min_level(cfg)
+    for b in bad + bad2:
+        warn(f"rpot.json {b}")
+    flags = {"max_level": ("--max-level", A.max_level), "sample_per_hour": ("--sample", A.sample),
+             "sources_per_hour": ("--sources", A.sources)}
+    new = dict(cur)
+    if A.noise_on or A.noise_off:
+        new["enabled"] = bool(A.noise_on)
+    for k, lo, hi, _d in CFGM.NOISE_LIMITS:
+        flag, v = flags[k]
+        if v is not None:
+            new[k] = _digits(flag, v, lo, hi)
+    plo, phi, pdef = CFGM.PUBLIC_MIN_LEVEL
+    new_lvl = _digits("--alert-level", A.alert_level, plo, phi) if A.alert_level is not None else lvl
+
+    def show(s, al):
+        return [f"noise gate          {'on' if s['enabled'] else 'OFF'}  (internet-facing decoys, public sources)",
+                f"--max-level         {s['max_level']}  (events up to this level are noise; 1..2, default 2)",
+                f"--sample            {s['sample_per_hour']}  (rows kept per decoy + type + hour; 0..1000, default 20)",
+                f"--sources           {s['sources_per_hour']}  (plus 1 row per source, up to this many per hour; "
+                f"0..20000, default 2000)",
+                f"--alert-level       {al}  (public-source alert records from this level; 3..5, default {pdef})"]
+    if new == cur and new_lvl == lvl:
+        if any(x is not None for x in (A.max_level, A.sample, A.sources, A.alert_level)) or A.noise_on or A.noise_off:
+            info("Noise settings unchanged — nothing to do.")
+            return
+        banner("Internet noise gate")
+        print("\n".join("  " + x for x in show(cur, lvl)))
+        return
+    banner("Change the internet noise gate")
+    print("\n".join("  " + x for x in show(new, new_lvl)))
+    if not new["enabled"]:
+        warn("with the gate off, every internet scan creates incidents and host rows again (the 1.0.1 behaviour)")
+    if not ask_yes("Apply? The console restarts (a few seconds; decoys keep running and retry).", True,
+                   flag=True if A.yes else None):
+        die("cancelled — nothing changed")
+    stored = {k: v for k, v in new.items() if v != CFGM.NOISE_DEFAULTS[k]}
+    if stored:
+        cfg["noise"] = stored
+    else:
+        cfg.pop("noise", None)
+    al = cfg.get("alerts") if isinstance(cfg.get("alerts"), dict) else {}
+    if new_lvl == pdef:
+        al.pop("public_min_level", None)
+    else:
+        al["public_min_level"] = new_lvl
+    cfg["alerts"] = al
+    _write_cfg(d, cfg)
+    _restart_console(d)
+    info(f"Saved in {d}/rpot.json (noise, alerts.public_min_level); kept by update.")
+
+
+# decoy flood limits: manager = rpot.json "floodgate" (rpotctl compose writes RPOT_EMIT_* into each decoy); remote decoy
+# host = conf/floodgate.json + the decoy's RPOT_EMIT_* lines in its compose file. Per host (the manager's setting does
+# not reach remote decoy hosts). Only set values are written, so a default install's compose file is unchanged.
+_FLOOD_ENV_LINE = re.compile(r"(?m)^      RPOT_EMIT_(?:BULK_RATE|OTHER_RATE|PER_SOURCE_MIN):[^\n]*\n")
+_FLOOD_ANCHOR = '      RPOT_STDOUT: "0"\n'
+_SENSOR_SVC = re.compile(r'(?m)^    command: \["sensor"\]\s*$')
+
+
+def floodgate_conf_path(d):
+    return os.path.join(d, "conf", FGM.CONF_FILE)
+
+
+def read_floodgate_conf(d, quiet=False):
+    """conf/floodgate.json of a remote decoy host -> clean stored values ({} when absent). No link followed, regular
+    file, size cap; a broken file is ignored with a warning (decoys keep the defaults) and never stops an install."""
+    p = floodgate_conf_path(d)
+    if not os.path.lexists(p):
+        return {}
+    try:
+        obj = json.loads(_read_regular(p, FGM.FILE_MAX).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        if not quiet:
+            warn(f"{p} is not readable ({type(e).__name__}): ignored, the decoys use the default flood limits")
+        return {}
+    vals, bad = FGM.clean(obj)
+    for b in bad if not quiet else ():
+        warn(f"{p}: {b}")
+    return vals
+
+
+def write_floodgate_conf(d, values):
+    p = floodgate_conf_path(d)
+    if A.dry_run:
+        info(f"[dry-run] would {'write ' + p + ': ' + json.dumps(values) if values else 'remove ' + p}")
+        return
+    if values:
+        write_private(p, json.dumps({k: values[k] for k in FGM.KEYS if k in values}, indent=1) + "\n", 0o600,
+                      owner=(0, 0) if os.geteuid() == 0 else None)
+    elif os.path.lexists(p):
+        if os.path.isdir(p) and not os.path.islink(p):
+            die(f"{p} is a directory — remove it by hand, then run the command again")
+        os.remove(p)                               # a symlink: the link itself, never its target
+
+
+def sensor_compose_floodgate(txt, values):
+    """A remote decoy host's compose text with RPOT_EMIT_* = values in every decoy service (old lines removed first,
+    new ones right after RPOT_STDOUT, where sensor_compose_text puts them: a regenerated file is byte-identical).
+    -> new text, or None when the decoy services cannot be matched one to one."""
+    base = _FLOOD_ENV_LINE.sub("", txt)
+    n = len(_SENSOR_SVC.findall(base))
+    if n == 0 or base.count(_FLOOD_ANCHOR) != n:
+        return None
+    add = "".join(line + "\n" for line in FGM.env_lines(values))
+    return base.replace(_FLOOD_ANCHOR, _FLOOD_ANCHOR + add)
+
+
+def sensor_update_floodgate(d, txt):
+    """Sensor update: the kept compose text gets the flood limits of conf/floodgate.json."""
+    vals = read_floodgate_conf(d)
+    new = sensor_compose_floodgate(txt, vals)
+    if new is None:
+        if vals:
+            warn(f"{d}/docker-compose.yml: the decoy service could not be matched, so the flood limits of "
+                 f"{floodgate_conf_path(d)} were not written (the decoy uses the defaults). After the update run: "
+                 f"sudo ./install.sh decoy-limits")
+        return txt
+    return new
+
+
+def _decoy_limits_args():
+    """-> (changes {key: int}, reset, show). Positional: show | reset; flags --bulk-rate N ... (checked first)."""
+    t = (A.target or "").lower()
+    if t not in ("", "show", "reset"):
+        die(f"unexpected argument: {_clean_text(A.target)[:40]} (decoy-limits [show | reset] [--bulk-rate N] "
+            f"[--other-rate N] [--per-source-min N])")
+    changes = {}
+    for k, _env, _lo, _hi, _default, _flag in FGM.LIMITS:
+        v = getattr(A, "fg_" + k, None)
+        if v is None:
+            continue
+        try:
+            changes[k] = FGM.parse_arg(k, v)
+        except ValueError as e:
+            die(f"{e} — nothing changed")
+    reset = t == "reset"
+    if reset and changes:
+        die("decoy-limits reset takes no values (reset = every decoy back to the defaults)")
+    if t == "show" and changes:
+        die("decoy-limits show changes nothing: give the values without 'show'")
+    return changes, reset, not changes and not reset
+
+
+def _decoy_limits_plan(old, new):
+    eo, en = FGM.effective(old), FGM.effective(new)
+    return [f"{flag:<17} {eo[k]} → {BOLD}{en[k]}{RST}" + ("" if k in new else f" {DIM}(default){RST}")
+            for k, _e, _lo, _hi, _d, flag in FGM.LIMITS if eo[k] != en[k] or (k in old) != (k in new)]
+
+
+def decoy_limits_mode():
+    """sudo ./install.sh decoy-limits [show]                       current limits of this host's decoys
+       sudo ./install.sh decoy-limits --bulk-rate N [--other-rate N] [--per-source-min N] [--yes]
+       sudo ./install.sh decoy-limits reset [--yes]                  back to the defaults
+    On the manager (its local decoys) or on a remote decoy host; --dir names either."""
+    changes, reset, show = _decoy_limits_args()
+    d = A.dir or "/opt/redpot/manager"
+    if not os.path.lexists(os.path.join(d, "rpot.json")):
+        sd = A.dir or "/opt/redpot/sensor"
+        if os.path.isfile(os.path.join(sd, "conf", "sensor.json")):
+            return _sensor_decoy_limits(sd, changes, reset, show)
+        die(f"no ReD-Pot manager in {d} and no remote decoy host in {sd} (--dir names the install)")
+    if show:
+        vals, bad = FGM.clean(_read_cfg(d).get(FGM.CONFIG_KEY))
+        for b in bad:
+            warn(f"rpot.json {b}")
+        banner("Decoy flood limits (local decoys of this manager)")
+        print("\n".join("  " + x for x in FGM.describe(vals)))
+        info(f"{DIM}Remote decoy hosts keep their own setting: run decoy-limits there.{RST}")
+        return
+    d, cfg = _settings_install("decoy-limits")
+    raw = cfg.get(FGM.CONFIG_KEY)
+    old, bad = FGM.clean(raw)
+    for b in bad:
+        warn(f"rpot.json {b}")
+    new = {} if reset else FGM.merge(old, changes)
+    if raw == (new or None):
+        info("Decoy flood limits unchanged — nothing to do.")
+        return
+    st = _add_context(d, slots=False, purpose="decoy-limits")
+    mi = st["ifs"][st["mgmt"]]["ip"]
+    banner("Decoy flood limits (local decoys of this manager)")
+    print("\n".join("  " + x for x in _decoy_limits_plan(old, new)) or "  (a broken stored value is cleaned up)")
+    if not ask_yes("Apply? The local decoys are recreated with the new limits (a few seconds).", True,
+                   flag=True if A.yes else None):
+        die("cancelled — nothing changed")
+    global EXECUTING
+    EXECUTING = True
+    if new:
+        cfg[FGM.CONFIG_KEY] = new
+    else:
+        cfg.pop(FGM.CONFIG_KEY, None)
+    _write_cfg(d, cfg)
+    ctl(d, "compose", "-d", "/d", "--ui-bind", mi)   # RPOT_EMIT_* into every local decoy (set values only)
+    run(["systemctl", "reload", "redpot"], check=False)   # compose up -d: only the decoys whose environment changed
+    banner("Decoy flood limits updated" if new else "Decoy flood limits back to the defaults")
+    print("\n".join("  " + x for x in FGM.describe(new)))
+    info(f"{DIM}Saved in {d}/rpot.json (\"{FGM.CONFIG_KEY}\"); kept by update, add-decoy and set-access.{RST}\n")
+
+
+def _sensor_decoy_limits(d, changes, reset, show):
+    if show:
+        banner("Decoy flood limits (the decoy of this remote host)")
+        print("\n".join("  " + x for x in FGM.describe(read_floodgate_conf(d))))
+        return
+    marker_guard("sensor")
+    cur = installed_version(d)
+    if cur != VERSION:
+        die(f"this sensor runs {cur or 'an unknown version'}; decoy-limits needs {VERSION}. Run sudo ./install.sh "
+            f"update first.")
+    old = read_floodgate_conf(d)
+    new = {} if reset else FGM.merge(old, changes)
+    p = os.path.join(d, "docker-compose.yml")
+    txt = _read_regular(p, CFG_MAX).decode("utf-8")
+    text = sensor_compose_floodgate(txt, new)
+    if text is None:
+        die(f"{p}: the decoy service could not be matched (edited by hand?) — nothing changed. Run sudo "
+            f"./install.sh update to rewrite it, then decoy-limits again.")
+    try:
+        on_disk = json.loads(_read_regular(floodgate_conf_path(d), FGM.FILE_MAX).decode("utf-8")) \
+            if os.path.lexists(floodgate_conf_path(d)) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        on_disk = "broken"
+    if text == txt and on_disk == (new or None):
+        info("Decoy flood limits unchanged — nothing to do.")
+        return
+    banner("Decoy flood limits (the decoy of this remote host)")
+    print("\n".join("  " + x for x in _decoy_limits_plan(old, new)) or "  (the stored file is cleaned up)")
+    if not ask_yes("Apply? The decoy of this host is recreated with the new limits (a few seconds).", True,
+                   flag=True if A.yes else None):
+        die("cancelled — nothing changed")
+    global EXECUTING
+    EXECUTING = True
+    write_floodgate_conf(d, new)
+    if A.dry_run:
+        info(f"[dry-run] would write {p} (RPOT_EMIT_* of the decoy)")
+    else:
+        write_private(p, text)
+    run(["systemctl", "reload", "redpot-sensor"], check=False)
+    banner("Decoy flood limits updated" if new else "Decoy flood limits back to the defaults")
+    print("\n".join("  " + x for x in FGM.describe(new)))
+    info(f"{DIM}Saved in {floodgate_conf_path(d)}; kept by update.{RST}\n")
+
+
+
+# ----------------------------------------------------------------------------- update: retention choice (D-242)
+# An update from 1.0.0 / 1.0.1 to 1.0.2 switches the install to the 1.0.2 retention policy. Before "Update now?" the
+# operator sees how many events the first purge (about 5 min after the console starts) would delete, and chooses the
+# event retention: the value the install had (console.retention_days, at most 90; 1.0.x kept 90 days when unset) or
+# 30 days (the 1.0.2 default). Unattended: --events-days N, else an explicit retention_days is kept, else 30 (the
+# documented 1.0.2 default). The choice is written to rpot.json before the new console starts.
+LAST_PROBE = {}                            # {"events": events_probe() result of this run}
+LEGACY_EVENT_DAYS = 90                     # 1.0.0 / 1.0.1 kept events 90 days when console.retention_days was unset
+PROBE_TIMEOUT = 15                         # s; a handful of index / primary-key seeks, never a table scan
+
+# Run in a child process on a read-only connection (the database is written by uid 10001; root never runs more than
+# these seeks on it). probe() is also imported by the tests (op-count bound). Ids grow with time, so "events older
+# than the cut" ~ ids below the first id at or after the cut: one ev_ts seek, or a bisection over the id range with
+# primary-key probes when ev_ts is missing. Never COUNT(*), never a scan.
+_PROBE_CODE = r'''
+def probe(c, cuts):
+    lo = c.execute("SELECT MIN(id) FROM events").fetchone()[0]     # one aggregate per statement: a b-tree end seek
+    hi = c.execute("SELECT MAX(id) FROM events").fetchone()[0]     # (MIN and MAX together would scan the table)
+    out = {"lo": lo, "hi": hi, "first": {}, "oldest": None, "method": None}
+    if lo is None:
+        return out
+    has = c.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ev_ts' AND tbl_name='events'").fetchone()
+    out["method"] = "index" if has else "ids"
+    if has:
+        r = c.execute("SELECT ts FROM events INDEXED BY ev_ts WHERE ts IS NOT NULL ORDER BY ts LIMIT 1").fetchone()
+        out["oldest"] = r[0] if r else None
+        for cut in cuts:
+            r = c.execute("SELECT id FROM events INDEXED BY ev_ts WHERE ts >= ? ORDER BY ts LIMIT 1", (cut,)).fetchone()
+            out["first"][cut] = r[0] if r else hi + 1
+            if not c.execute("SELECT 1 FROM events INDEXED BY ev_ts WHERE ts < ? LIMIT 1", (cut,)).fetchone():
+                out["first"][cut] = lo                 # nothing older than the cut: the estimate is 0
+        return out
+    def at(i):
+        return c.execute("SELECT id, ts FROM events WHERE id >= ? ORDER BY id LIMIT 1", (i,)).fetchone()
+    r = at(lo)
+    out["oldest"] = r[1] if r else None
+    for cut in cuts:
+        a, b = lo, hi + 1
+        for _ in range(64):
+            if a >= b:
+                break
+            m = (a + b) // 2
+            r = at(m)
+            if r is None or (isinstance(r[1], str) and r[1] >= cut):
+                b = m                      # no row at or after m, or it is new enough
+            else:
+                a = r[0] + 1
+        out["first"][cut] = a
+    return out
+'''
+_PROBE_MAIN = r'''
+c, _fd = open_db(sys.argv[1])
+cuts = [x for x in sys.argv[2:] if len(x) <= 40]
+print(json.dumps(probe(c, cuts)))
+'''
+
+
+def _iso_cut(days, now=None):
+    t = (time.time() if now is None else now) - days * 86400
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
+
+
+def events_probe(db, days_list, now=None, image=None):
+    """{days: estimated events older than days} + oldest ts + id span, from the child probe. None when it fails or
+    takes longer than PROBE_TIMEOUT (the update goes on; the preview says it has no estimate)."""
+    if not db or not image:
+        return None
+    cuts = {d: _iso_cut(d, now) for d in days_list}
+    try:
+        r = db_helper(image, _PROBE_CODE + _PROBE_MAIN, [HELPER_DB, *cuts.values()], PROBE_TIMEOUT)
+        v = json.loads((r.stdout or "").strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None
+    if not isinstance(v, dict):
+        return None
+    lo, hi, first = v.get("lo"), v.get("hi"), v.get("first") or {}
+    if lo is None:
+        return {"total": 0, "old": {d: 0 for d in days_list}, "oldest": None, "method": None}
+    if type(lo) is not int or type(hi) is not int or not isinstance(first, dict):
+        return None
+    old = {}
+    for d, cut in cuts.items():
+        f = first.get(cut)
+        old[d] = max(0, min(hi + 1, f) - lo) if type(f) is int else None
+    oldest = _ts_or_none(v.get("oldest"))         # printed to root's terminal: strict ISO time only
+    return {"total": hi - lo + 1, "old": old, "oldest": oldest, "method": v.get("method")}
+
+
+def _approx(n):
+    if n is None:
+        return "an unknown number of"
+    if n >= 10 ** 6:
+        return f"~{n / 10 ** 6:.1f}M"
+    if n >= 10 ** 4:
+        return f"~{round(n / 1000)}k"
+    return f"~{n}" if n else "no"
+
+
+def _age_days(ts, now=None):
+    try:
+        t0 = time.mktime(time.strptime(ts[:19].replace(" ", "T"), "%Y-%m-%dT%H:%M:%S")) - time.timezone
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(0, int(((time.time() if now is None else now) - t0) // 86400))
+
+
+def current_event_days(cfg):
+    """(days the install keeps events now, explicit?) — retention.events / console.retention_days (3..90), else the
+    1.0.x default of 90 days."""
+    con = cfg.get("console") if isinstance(cfg.get("console"), dict) else {}
+    ret = con.get("retention") if isinstance(con.get("retention"), dict) else {}
+    if "events" in ret or "retention_days" in con:
+        return CFGM.retention_policy(cfg)[0]["events"], True
+    return LEGACY_EVENT_DAYS, False
+
+
+def choose_update_retention(kind, d, cur, db):
+    """Before "Update now?" (manager, update to 1.0.2 from 1.0.0 / 1.0.1): preview the first purge, then the event
+    retention to write. -> days, or None when nothing is to be written (sensor, no policy change in this step)."""
+    lo, hi, default = CFGM.RETENTION_EVENTS
+    given = getattr(A, "events_days", None)
+    if kind != "manager":
+        if given is not None:
+            die("--events-days is a manager setting (a remote sensor has no database) — not updating")
+        return None
+    if not (_vtuple(VERSION) >= (1, 0, 2) and _vtuple(cur) < (1, 0, 2)):
+        if given is not None:
+            die(f"--events-days with update applies to an update to 1.0.2 only; use sudo ./install.sh retention "
+                f"--events-days N")
+        return None
+    n_given = _digits("--events-days", given, lo, hi) if given is not None else None
+    now_days, explicit = current_event_days(_read_cfg(d))
+    auto = n_given if n_given is not None else (now_days if explicit else default)
+    options = sorted({now_days, default, auto})
+    pr = None if A.dry_run else events_probe(db, options, image=helper_image(d))
+    LAST_PROBE["events"] = pr                  # RC-65: the after-update rebuild estimate uses the same numbers
+    banner("Event retention after the update")
+    print(f"  This install keeps events {now_days} days"
+          + ("" if explicit else f" (the {cur} default)") + f". 1.0.2 keeps them {default} days by default; alert "
+          f"records {CFGM.RETENTION_ALERTS_DAYS} days and incidents / hosts {CFGM.RETENTION_INCIDENTS_DAYS} days.")
+    if pr is None:
+        print("  " + ("[dry-run] the database is not read." if A.dry_run else
+                      "No estimate of the old events (the database did not answer in time)."))
+    elif not pr["total"]:
+        print("  The database holds no events yet: the first clean-up deletes nothing.")
+    else:
+        age = _age_days(pr["oldest"]) if pr["oldest"] else None
+        print(f"  Stored events: {_approx(pr['total'])}; " + (
+            f"the oldest is from {pr['oldest'][:10]}" + (f" ({age} days old)." if age is not None else ".")
+            if pr["oldest"] else "the oldest event has no plain date (not shown)."))
+    est = (lambda n: "" if not pr or not pr["total"] else
+           f" — the first clean-up deletes {_approx(pr['old'].get(n))} events")
+    if n_given is None and not A.yes and now_days != default:
+        keep, new = (now_days, f"keep {now_days} days" + est(now_days)), (default, f"{default} days (1.0.2 default)"
+                                                                            + est(default))
+        opts = [keep, new] if auto == now_days else [new, keep]
+        n = int(choose("Event retention after the update?", [(str(v), t) for v, t in opts], 1))
+    else:
+        n = auto
+        print(f"  Events will be kept {BOLD}{n} days{RST}" + est(n) + "."
+              + ("" if n_given is not None or n == now_days else
+                 f" To keep {now_days} days instead: --events-days {now_days}."))
+    info(f"{DIM}The clean-up starts about 5 min after the new console starts and runs in small steps in the background "
+         f"(event intake continues). Change it later with sudo ./install.sh retention --events-days N; deleted events "
+         f"are gone.{RST}")
+    return n
+
+
+def write_update_retention(d, days):
+    """console.retention.events = days (replaces console.retention_days) in rpot.json, owner and mode kept — before
+    the new console starts, so its first purge uses it. The update backup holds the previous rpot.json (rollback)."""
+    if days is None:
+        return
+    cfg = _read_cfg(d)
+    ret = cfg["console"].get("retention") if isinstance(cfg["console"].get("retention"), dict) else {}
+    ret = {k: v for k, v in ret.items() if k in ("events", "resume")}
+    ret["events"] = days
+    cfg["console"]["retention"] = ret
+    cfg["console"].pop("retention_days", None)
+    _write_cfg(d, cfg)
+
+
+
 # ----------------------------------------------------------------------------- one installer at a time
 _LOCK = None
 
@@ -4761,6 +6433,24 @@ def single_instance():
 
 
 # ----------------------------------------------------------------------------- main
+MODE_FLAGS = {"update": ("backup_dir", "no_db_backup", "events_days"), "retention": ("events_days", "resume"),
+              "noise": ("noise_on", "noise_off", "max_level", "sample", "sources", "alert_level"),
+              "decoy-limits": tuple("fg_" + k for k in FGM.KEYS)}
+
+
+def _check_mode_flags(ap):
+    """A mode-specific option given with another mode would be silently ignored: refuse it instead."""
+    allowed = {}
+    for mode, names in MODE_FLAGS.items():
+        for n in names:
+            allowed.setdefault(n, []).append(mode)
+    for n, modes in allowed.items():
+        v = getattr(A, n, None)
+        if v not in (None, False) and A.mode not in modes:
+            ap.error(f"--{n.removeprefix('fg_').replace('_', '-').replace('noise-', '')} is an option of "
+                     + " / ".join(f"'{m}'" for m in modes) + " only")
+
+
 def pick_mode(options):
     while True:
         try:
@@ -4778,8 +6468,9 @@ def main():
                "  manager. Default file ./redpot-export-FROM_TO.json, mode 0600; an existing file is kept unless\n"
                "  --force (which only replaces your own regular file). Too large: narrow the date range.")
     ap.add_argument("mode", nargs="?", choices=["manager", "sensor", "add-decoy", "remove-decoy", "set-access",
-                                                "update", "uninstall", "reset-token", "geoip", "export"])
-    ap.add_argument("target", nargs="?", help="remove-decoy: name of the decoy")
+                                                "update", "uninstall", "reset-token", "geoip", "export",
+                                                "version", "retention", "noise", "decoy-limits"])
+    ap.add_argument("target", nargs="?", help="remove-decoy: name of the decoy; decoy-limits: show | reset")
     ap.add_argument("--wall", action="store_true", help="reset-token: also issue a new read-only wall link")
     ap.add_argument("--token", help="reset-token: use this token instead of a random one (≥16 chars)")
     ap.add_argument("--wall-allow", help="reset-token: wall screens allowed from these IPs/networks only "
@@ -4834,7 +6525,40 @@ def main():
     ap.add_argument("--force", action="store_true",
                     help="manager/sensor: redo an existing install; export: replace an existing file (your own regular file only)")
     ap.add_argument("--dry-run", action="store_true", help="show what would happen; change nothing")
-    A = ap.parse_intermixed_args()
+    g = ap.add_argument_group("update (CE 1.0.2)")
+    g.add_argument("--backup-dir", metavar="PATH",
+                   help="update: put the database copy in PATH/redpot-update-<time>/ (PATH: absolute, root-owned, not "
+                        "group/other-writable up to /, no symlink, a local file system, not under the install dir, "
+                        "/var/lib/docker or /var/backups/redpot) — for a disk without room for the copy")
+    g.add_argument("--no-db-backup", action="store_true",
+                   help="update: LAST RESORT, skip the database copy (configuration is still backed up). Needs a typed "
+                        "confirmation on a terminal; --yes never replaces it. A damaged database cannot be restored")
+    g = ap.add_argument_group("retention / noise / decoy-limits (CE 1.0.2)")
+    g.add_argument("--events-days", metavar="N", help="retention: keep events N days (3..90, default 30); update "
+                                                       "to 1.0.2: the event retention to switch to (unattended)")
+    g.add_argument("--resume", action="store_true", help="retention: resume a purge the console paused")
+    g.add_argument("--on", dest="noise_on", action="store_true", help="noise: turn the internet noise gate on")
+    g.add_argument("--off", dest="noise_off", action="store_true", help="noise: turn the internet noise gate off")
+    g.add_argument("--max-level", metavar="N", help="noise: events up to this level are noise (1..2, default 2)")
+    g.add_argument("--sample", metavar="N", help="noise: rows kept per decoy + type + hour (0..1000, default 20)")
+    g.add_argument("--sources", metavar="N",
+                   help="noise: plus one row per source, up to N sources per decoy + type + hour (0..20000, default 2000)")
+    g.add_argument("--alert-level", metavar="N",
+                   help="noise: alert records for public sources from this level (3..5, default 4)")
+    for k, _env, lo, hi, default, flag in FGM.LIMITS:
+        g.add_argument(flag, dest="fg_" + k, metavar="N",
+                       help=f"decoy-limits: {FGM.UNITS[k]} ({lo}..{hi}, default {default})")
+    A, extra = ap.parse_known_intermixed_args()
+    if extra:
+        if A.mode == "retention":
+            lo, hi, _d = CFGM.RETENTION_EVENTS
+            die(f"unknown option {_clean_text(' '.join(extra))[:60]}: " + ENTERPRISE_RETENTION.format(
+                a=CFGM.RETENTION_ALERTS_DAYS, i=CFGM.RETENTION_INCIDENTS_DAYS, lo=lo, hi=hi))
+        ap.error("unrecognized arguments: " + " ".join(extra))
+    _check_mode_flags(ap)
+    if A.mode == "version":                        # F3: read-only, no root, no lock, no banner (scriptable)
+        show_version()
+        return
     print(f"\n{RED}{BOLD}  ReD-Pot{RST} {DIM}by RedSide Security — installer{RST}")
     if os.geteuid() != 0 and not A.dry_run:
         die("run as root:  sudo ./install.sh")
@@ -4850,7 +6574,8 @@ def main():
         ("uninstall", "Uninstall ReD-Pot (restores host SSH to port 22)")])
     {"manager": install_manager, "sensor": install_sensor, "uninstall": uninstall, "reset-token": reset_token,
      "geoip": geoip_later, "add-decoy": add_decoy, "remove-decoy": remove_decoy, "set-access": set_access, "update": update,
-     "export": export_data}[mode]()
+     "export": export_data, "retention": retention_mode, "noise": noise_mode,
+     "decoy-limits": decoy_limits_mode}[mode]()
 
 
 if __name__ == "__main__":

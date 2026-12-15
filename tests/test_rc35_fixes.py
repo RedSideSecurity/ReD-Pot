@@ -52,7 +52,7 @@ class TestB2WorldmapFeed(_Eng):
     def test_internal_noise_does_not_empty_feed(self):
         # was: 400 newer internal L2 events used the whole LIMIT 400 window → feed empty
         self.e.ingest([ev("http.sensitive", EXT_L4, path="/.env")])
-        self.e.ingest([ev("http.request", "192.168.1.181", path=f"/i{i}") for i in range(450)])
+        self.e.ingest([ev("http.request", "192.168.70.181", path=f"/i{i}") for i in range(450)])
         f = self.feed()
         self.assertEqual([x["src_ip"] for x in f], [EXT_L4])
         self.assertTrue(self.l4_shown())
@@ -104,22 +104,22 @@ class TestB2WorldmapFeed(_Eng):
         """Client report: an external L4 happened minutes ago, then an internal vulnerability scan (500 L2+ from
         one host) and internet scanners (50 L2/L3 from public IPs) — and the user selects L4+ on the map."""
         self.e.ingest([ev("http.sensitive", EXT_L4, path="/.env")])
-        self.e.ingest([ev("http.request", "192.168.1.181", path=f"/vuln{i}") for i in range(500)])
+        self.e.ingest([ev("http.request", "192.168.70.181", path=f"/vuln{i}") for i in range(500)])
         self.e.ingest([ev("http.scanner", f"45.95.4.{i + 1}", path=f"/s{i}") for i in range(50)])
         self.assertTrue(self.l4_shown())
         self.assertTrue(self.l4_shown(min_level=4))
         self.assertTrue(self.l4_shown(hours=0.25))
         f = self.feed()
-        self.assertFalse(any(x["src_ip"] == "192.168.1.181" for x in f))
+        self.assertFalse(any(x["src_ip"] == "192.168.70.181" for x in f))
         self.assertTrue(f[0]["desc"] and isinstance(f[0]["data"], dict))   # rows keep the shape the UI uses
 
     def test_empty_and_internal_only(self):
         self.assertEqual(self.feed(), [])
-        self.e.ingest([ev("http.sensitive", "192.168.1.181", path="/.env")])
+        self.e.ingest([ev("http.sensitive", "192.168.70.181", path="/.env")])
         self.assertEqual(self.feed(), [])
 
     def _selects(self):
-        """Count the feed's page queries (sqlite trace callback)."""
+        """Count the feed's scan queries (sqlite trace callback)."""
         n = []
         self.e.db.set_trace_callback(lambda q: n.append(q) if q.startswith("SELECT * FROM events WHERE id>=")
                                      and "ORDER BY id DESC LIMIT" in q else None)
@@ -171,12 +171,11 @@ class TestB2WorldmapFeed(_Eng):
 
     def test_feed_scan_stops_when_full(self):
         self._bulk([self._row(f"45.96.{i // 256}.{i % 256}") for i in range(1, 3001)])
-        self.e.FEED_PAGE = 100
         n = self._selects()
         f = self.e._worldmap_feed("2000-01-01T00:00:00Z")
         self.assertEqual(len(f), Engine.FEED_SIZE)
         self.e.db.set_trace_callback(None)
-        self.assertEqual(len(n), 2)            # one page for the 40 rows, one for the (empty) L4+ reserve scan
+        self.assertEqual(len(n), 2)            # one stream for the 40 rows, one for the (empty) L4+ reserve scan
 
     def test_late_timestamped_event_does_not_hide_the_feed(self):
         """Final review R3-L2: 10 events in the range, then one that ARRIVES last but carries the earliest timestamp
@@ -196,13 +195,13 @@ class TestB2WorldmapFeed(_Eng):
     def test_feed_scan_has_a_hard_cap(self):
         """An internal flood larger than the cap: the refresh stays cheap; the L4+ reserve scan is separate."""
         self._bulk([self._row(EXT_L4, 4, "http.sensitive"), self._row("45.95.9.9")]
-                   + [self._row("192.168.1.181") for _ in range(1000)])
-        self.e.FEED_PAGE, self.e.FEED_SCAN_MAX = 100, 300
+                   + [self._row("192.168.70.181") for _ in range(1000)])
+        self.e.FEED_SCAN_MAX = 300
         n = self._selects()
         f = self.e._worldmap_feed("2000-01-01T00:00:00Z")
         self.e.db.set_trace_callback(None)
         self.assertEqual([x["src_ip"] for x in f], [EXT_L4])          # older L2 beyond the cap is not reached
-        self.assertEqual(len(n), 3 + 2)       # general: 3 pages (cap 300 rows) · L4+: 1 row, then an empty page
+        self.assertEqual(len(n), 2)           # RC-64: one streamed scan each (general: cap 300 rows · L4+ reserve)
 
     @pytest.mark.slow
     def test_many_external_sources(self):
@@ -220,7 +219,7 @@ class TestB2WorldmapFeed(_Eng):
 
 class TestB4MappedIPv6(_Eng):
     def test_helpers(self):
-        self.assertEqual(norm_ip("::ffff:192.168.1.181"), "192.168.1.181")
+        self.assertEqual(norm_ip("::ffff:192.168.70.181"), "192.168.70.181")
         self.assertEqual(norm_ip("::FFFF:8.8.8.8"), "8.8.8.8")
         self.assertEqual(norm_ip("2001:db8::1"), "2001:db8::1")
         self.assertEqual(norm_ip("not-an-ip"), "not-an-ip")
@@ -229,7 +228,7 @@ class TestB4MappedIPv6(_Eng):
         self.assertEqual(str(ip_obj(" 10.0.0.1 ")), "10.0.0.1")
 
     def test_is_internal_and_allowlist(self):
-        self.assertTrue(self.e.is_internal("::ffff:192.168.1.181"))
+        self.assertTrue(self.e.is_internal("::ffff:192.168.70.181"))
         self.assertTrue(self.e.is_internal("::ffff:10.1.2.3"))           # internal_nets
         self.assertFalse(self.e.is_internal("::ffff:8.8.8.8"))
         self.assertTrue(self.e._allowed("::ffff:172.30.0.5"))           # allowlist 172.30.0.5/32
@@ -256,10 +255,10 @@ class TestB4MappedIPv6(_Eng):
         self.assertTrue(self.e.is_internal("::ffff:198.51.100.7"))
 
     def test_ingest_stores_plain_ipv4(self):
-        self.e.ingest([dict(ev("http.sensitive", "::ffff:192.168.1.181", path="/.env"), sensor_ip="::ffff:172.30.0.22")])
+        self.e.ingest([dict(ev("http.sensitive", "::ffff:192.168.70.181", path="/.env"), sensor_ip="::ffff:172.30.0.22")])
         r = self.e.db.execute("SELECT src_ip, sensor_ip FROM events").fetchone()
-        self.assertEqual((r["src_ip"], r["sensor_ip"]), ("192.168.1.181", "172.30.0.22"))
-        self.assertEqual(self.e.incidents()[0]["src_ip"], "192.168.1.181")
+        self.assertEqual((r["src_ip"], r["sensor_ip"]), ("192.168.70.181", "172.30.0.22"))
+        self.assertEqual(self.e.incidents()[0]["src_ip"], "192.168.70.181")
         self.assertEqual(self.feed(), [])                                   # internal → not on the world map
         self.assertEqual(self.e.worldmap()["points"], [])
 
@@ -274,12 +273,12 @@ class TestB4MappedIPv6(_Eng):
     def test_emitter_normalises_src(self):
         em = Emitter("WEB01", "linux-web-hosting", None, None, stdout=False, start=False,
                      data_dir=self.tmp.name)
-        e = em.emit("http.request", src=("::ffff:192.168.1.181", 50000), dst_port=80, proto="http")
-        self.assertEqual(e["src_ip"], "192.168.1.181")
+        e = em.emit("http.request", src=("::ffff:192.168.70.181", 50000), dst_port=80, proto="http")
+        self.assertEqual(e["src_ip"], "192.168.70.181")
 
     def test_sensor_is_private(self):
         from rpot.sensor.base import is_private
-        self.assertTrue(is_private("::ffff:192.168.1.1"))
+        self.assertTrue(is_private("::ffff:192.168.70.1"))
         self.assertFalse(is_private("::ffff:8.8.8.8"))
         self.assertFalse(is_private("nope"))
         self.assertFalse(is_private(None))
@@ -362,10 +361,10 @@ class TestB4ConsoleApp(unittest.TestCase):
         app = create_app(mkcfg(tmp.name), os.path.join(tmp.name, "t.db"))
         tok = next(k for k, t in app.engine.fleet.all_tokens().items() if t.get("kind") == "document")
         c = app.test_client()
-        c.get(f"/c/{tok}.png", environ_base={"REMOTE_ADDR": "::ffff:192.168.1.181"})
+        c.get(f"/c/{tok}.png", environ_base={"REMOTE_ADDR": "::ffff:192.168.70.181"})
         db = sqlite3.connect(os.path.join(tmp.name, "t.db"))
         self.addCleanup(db.close)
-        self.assertEqual(db.execute("SELECT src_ip FROM events WHERE type='canary.hit'").fetchone()[0], "192.168.1.181")
+        self.assertEqual(db.execute("SELECT src_ip FROM events WHERE type='canary.hit'").fetchone()[0], "192.168.70.181")
 
 
 

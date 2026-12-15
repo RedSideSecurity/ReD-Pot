@@ -196,7 +196,9 @@ class TestStaticSources(unittest.TestCase):
 
     def test_assets_are_local(self):
         html = read("index.html")
-        for ref in re.findall(r'(?:src|href)="([^"]+)"', html):
+        for tag, ref in re.findall(r'<(\w+)[^>]*?\s(?:src|href)="([^"]+)"', html):
+            if tag == "a" and ref == "https://redpot.redside.io/":     # RC-37 Enterprise pill: a link, not an asset
+                continue
             self.assertTrue(ref.startswith("/") and not ref.startswith("//"), ref)
 
     def test_js_is_balanced(self):
@@ -228,12 +230,9 @@ class TestStaticSources(unittest.TestCase):
         free text (limit.message, error bodies, edition) only ever goes into textContent."""
         js = read("app.js")
         fl = js[js.index("async function loadFleet"):js.index('$("#fadd").onclick')]
-        html_part = fl[:fl.index('$$("#fleet [data-delete]")')]
-        for expr in re.findall(r"\$\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", html_part):
-            e = expr.strip()
-            ok = (e.startswith("esc(") or e in ("rows",) or e.startswith("s.revoked ?") or e.startswith("s.remote ?")
-                  or e.startswith("admin") or e.startswith("hasLocal ?"))
-            self.assertTrue(ok, f"unescaped interpolation in fleet HTML: ${{{e}}}")
+        # CE 1.0.2 (RC-51): the fleet table is built with el()/textContent, no HTML strings at all
+        self.assertNotIn("innerHTML", fl)
+        self.assertNotIn("${esc(", fl)
         for fn in ("renderSlots", "exportJson", "exportError"):
             body = js[js.index(f"function {fn}"):]
             body = body[:body.index("\n}\n")]

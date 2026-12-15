@@ -1,13 +1,15 @@
 # ReD-Pot release: on a version tag (vX.Y.Z), run the full CI, build the multi-arch image, push it to ghcr.io
 # with provenance + SBOM, verify the pushed image, then create the GitHub Release from CHANGELOG.md.
 #
-# The image is accepted by the installer (installer/redpot_install.py ensure_image) only when its label
-# io.redside.src-sha256 equals src_hash() of the user's checkout. SRC_SHA is therefore computed by importing the
-# installer and calling its own src_hash(): there is no second implementation here that could drift
+# The installer (installer/redpot_install.py ensure_image) pulls the image BY DIGEST: the digest comes from
+# red-pot-image.json, attached to the GitHub Release by this workflow after the pushed image passed the verify job
+# (P-6, RC-92). Its label io.redside.src-sha256 must also equal src_hash() of the user's checkout (extra check).
+# SRC_SHA is computed by importing the installer and calling its own src_hash(), and red-pot-image.json is checked
+# with the installer's own parse_image_manifest(): no second implementation here that could drift
 # (tests/test_release_workflow.py enforces this).
 #
-# Only the versioned tag is pushed, no :latest: the installer always pulls <image>:<VERSION> and verifies it, and a
-# moving :latest would invite unpinned, unverified pulls.
+# Only the versioned tag is pushed, no :latest: the installer pulls <image>@<digest of this release> (the tag
+# <image>:<VERSION> is for people), and a moving :latest would invite unpinned, unverified pulls.
 # Third-party actions are pinned to full commit SHAs; the version is noted next to each pin.
 name: Release
 
@@ -184,6 +186,8 @@ jobs:
       contents: read
       packages: read
       attestations: read
+    outputs:
+      manifest: ${{ steps.manifest.outputs.manifest }}
     env:
       REF: ${{ needs.meta.outputs.ref }}
       IMAGE: ${{ needs.meta.outputs.image }}
@@ -191,6 +195,12 @@ jobs:
       SRC_SHA: ${{ needs.meta.outputs.src_sha }}
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm64
@@ -233,10 +243,45 @@ jobs:
               print("::error::" + "; ".join(bad))
               sys.exit(1)
           PY
-      - name: Installer check (docker pull + label, as ensure_image does)
+      - name: Image manifest for the installer (red-pot-image.json)
+        id: manifest
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
         run: |
-          docker pull -q "$REF"
-          got=$(docker image inspect -f '{{index .Config.Labels "io.redside.src-sha256"}}' "$REF")
+          docker buildx imagetools inspect --raw "$REF@$DIGEST" > image-index.json
+          python3 -I - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "installer"))
+          import redpot_install as inst                      # the installer's own parser checks what we publish
+
+          index = json.load(open("image-index.json", encoding="utf-8"))
+          plats = {}
+          for m in index.get("manifests", []):
+              p = m.get("platform") or {}
+              if p.get("os") == "unknown":                  # attestation manifests, not runnable images
+                  continue
+              plats[f"{p.get('os')}/{p.get('architecture')}"] = m["digest"]
+          manifest = {"schema": 1, "version": os.environ["VERSION"], "image": os.environ["IMAGE"],
+                      "tag": os.environ["VERSION"], "digest": os.environ["DIGEST"],
+                      "platforms": {k: plats[k] for k in sorted(plats)},
+                      "src_sha256": os.environ["SRC_SHA"], "source_commit": os.environ["SOURCE_COMMIT"]}
+          text = json.dumps(manifest, sort_keys=True)
+          try:
+              inst.parse_image_manifest(text, version=inst.VERSION, repo=inst.REGISTRY_REPO)
+          except ValueError as e:
+              print(f"::error::red-pot-image.json refused by the installer: {e}")
+              sys.exit(1)
+          if manifest["src_sha256"] != inst.src_hash():
+              print("::error::red-pot-image.json src_sha256 differs from this checkout's src_hash()")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"manifest={text}\n")
+          print(text)
+          PY
+      - name: Installer check (docker pull by digest + label, as ensure_image does)
+        run: |
+          docker pull -q "$IMAGE@$DIGEST"
+          got=$(docker image inspect -f '{{index .Config.Labels "io.redside.src-sha256"}}' "$IMAGE@$DIGEST")
           [ "$got" = "$SRC_SHA" ] || { echo "::error::pulled label $got != $SRC_SHA"; exit 1; }
       - name: Smoke test (amd64 + arm64)
         run: |
@@ -271,9 +316,12 @@ jobs:
       SRC_SHA: ${{ needs.meta.outputs.src_sha }}
       NOTES: ${{ needs.meta.outputs.notes }}
       PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+      MANIFEST: ${{ needs.verify.outputs.manifest }}
     steps:
       - name: Create release
         run: |
+          [ -n "$MANIFEST" ] || { echo "::error::verify job produced no image manifest"; exit 1; }
+          printf '%s\n' "$MANIFEST" > red-pot-image.json
           {
             printf '%s\n\n' "$NOTES"
             printf '### Container image\n\n'
@@ -281,8 +329,9 @@ jobs:
             printf -- '- digest: `%s`\n' "$DIGEST"
             printf -- '- source hash label `io.redside.src-sha256`: `%s`\n' "$SRC_SHA"
             printf -- '- provenance: `gh attestation verify oci://%s --repo %s`\n' "$REF" "$GITHUB_REPOSITORY"
+            printf -- '- `red-pot-image.json` (attached): the digest the installer pulls by\n'
           } > release-notes.md
           extra=()
           [ "$PRERELEASE" = "true" ] && extra+=(--prerelease)
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "ReD-Pot $VERSION" --notes-file release-notes.md "${extra[@]}"
+            --title "ReD-Pot $VERSION" --notes-file release-notes.md "${extra[@]}" red-pot-image.json

@@ -1,24 +1,30 @@
 """SSH emulator (paramiko): realistic banner, password + public-key auth, simulated shell.
 
-Nothing the attacker types is ever executed. The shell answers a small set of commands
-from the persona and the bait home directory; everything else gets a believable error.
+Nothing the attacker types is ever executed. The shell (fakeshell.FakeShell) answers from the persona
+(linuxhost.Host: distribution, accounts, disks, memory, processes, web root) and the bait tree.
 Events: ssh.client (2: version string), auth.failed (3), honeytoken.used (5),
 auth.success (4), cmd.exec (4), ssh.download (4: wget/curl URL recorded, not fetched).
 """
+import hashlib
 import os
-import posixpath
-import re
+import secrets
 import threading
 import time
 
 import logging
 
 import paramiko
+from paramiko.compress import ZlibCompressor, ZlibDecompressor
+from paramiko.kex_curve25519 import KexCurve25519
+from paramiko.kex_gex import KexGexSHA256
+from paramiko.kex_group14 import KexGroup14SHA256
+from paramiko.kex_group16 import KexGroup16SHA512
+from paramiko.primes import ModulusPack
 
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)   # attacker garbage must not flood container logs
 
 from rpot.sensor import base
-from rpot.sensor.base import serve_tcp, safe_join
+from rpot.sensor.base import serve_tcp
 
 # RC-31 (N-3 review): every SSH session channel is served by its own thread, so channels are capped like OpenSSH's
 # MaxSessions (default 10) per connection and charged to the decoy-wide budget (base.take_aux, kind "ssh-channel":
@@ -26,6 +32,132 @@ from rpot.sensor.base import serve_tcp, safe_join
 # SSH_OPEN_ADMINISTRATIVELY_PROHIBITED ("open failed").
 MAX_CHANNELS = 10
 CHANNEL_KIND = "ssh-channel"
+
+
+# ---- RC-99 (re-test R-2): offer what a stock OpenSSH sshd offers, not paramiko's defaults --------------------------
+# OpenSSH 8.9p1 (Ubuntu 22.04) and 9.2p1 (Debian 12) server defaults, in their order (myproposal.h KEX_SERVER_*,
+# host keys rsa + ecdsa + ed25519 from list_hostkey_types()). Left out because paramiko cannot do them (a client would
+# pick them and fail): sntrup761x25519-sha512@openssh.com, chacha20-poly1305@openssh.com and the umac-* MACs.
+# paramiko appends kex-strict-s-v00@openssh.com itself, as a Terrapin-patched OpenSSH does.
+SERVER_KEX = ("curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384",
+              "ecdh-sha2-nistp521", "diffie-hellman-group-exchange-sha256", "diffie-hellman-group16-sha512",
+              "diffie-hellman-group18-sha512", "diffie-hellman-group14-sha256")
+SERVER_HOSTKEYS = ("rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ssh-ed25519")
+SERVER_CIPHERS = ("aes128-ctr", "aes192-ctr", "aes256-ctr", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com")
+SERVER_MACS = ("hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha1-etm@openssh.com",
+               "hmac-sha2-256", "hmac-sha2-512", "hmac-sha1")
+SERVER_COMPRESSION = ("none", "zlib@openssh.com")
+
+# RFC 3526 8192-bit MODP group (group 18), g = 2. tests/test_rc99_ssh_algos.py re-derives it from pi.
+P18 = int(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B"
+    "302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE6"
+    "49286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+    "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF695581718"
+    "3995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7D"
+    "B3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200C"
+    "BBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A92108011A723C12A787E6D788719A10BDBA5B26"
+    "99C327186AF4E23C1A946834B6150BDA2583E9CA2AD44CE8DBBBC2DB04DE8EF92E8EFC141FBECAA6287C59474E6BC05D99B2964FA090C3A2"
+    "233BA186515BE7ED1F612970CEE2D7AFB81BDD762170481CD0069127D5B05AA993B4EA988D8FDDC186FFB7DC90A6C08F4DF435C934028492"
+    "36C3FAB4D27C7026C1D4DCB2602646DEC9751E763DBA37BDF8FF9406AD9E530EE5DB382F413001AEB06A53ED9027D831179727B0865A8918"
+    "DA3EDBEBCF9B14ED44CE6CBACED4BB1BDB7F1447E6CC254B332051512BD7AF426FB8F401378CD2BF5983CA01C64B92ECF032EA15D1721D03"
+    "F482D7CE6E74FEF6D55E702F46980C82B5A84031900B1C9E59E7C97FBEC7E8F323A97A7E36CC88BE0F1D45B7FF585AC54BD407B22B4154AA"
+    "CC8F6D7EBF48E1D814CC5ED20F8037E0A79715EEF29BE32806A1D58BB7C5DA76F550AA3D8A1FBFF0EB19CCB1A313D55CDA56C9EC2EF29632"
+    "387FE8D76E3C0468043E8F663F4860EE12BF2D5B0B7474D6E694F91E6DBE115974A3926F12FEE5E438777CB6A932DF8CD8BEC4D073B931BA"
+    "3BC832B68D9DD300741FA7BF8AFC47ED2576F6936BA424663AAB639C5AE4F5683423B4742BF1C978238F16CBE39D652DE3FDB8BEFC848AD9"
+    "22222E04A4037C0713EB57A81A23F0C73473FC646CEA306B4BCBC8862F8385DDFA9D4B7FA2C087E879683303ED5BDD3A062B3CF5B3A278A6"
+    "6D2A13F83F44F82DDF310EE074AB6A364597E899A0255DC164F31CC50846851DF9AB48195DED7EA1B1D510BD7EE74D73FAF36BC31ECFA268"
+    "359046F4EB879F924009438B481C6CD7889A002ED5EE382BC9190DA6FC026E479558E4475677E9AA9E3050E2765694DFC81F56E880B96E71"
+    "60C980DD98EDD3DFFFFFFFFFFFFFFFFF"
+    , 16)
+DH_EXP_BITS = 512             # private exponent size for the 8192-bit groups (OpenSSH: 2 x the cipher strength)
+HEAVY_DH_PER_MIN = 12         # 8192-bit DH costs ~0.5 s of CPU in Python: decoy-wide budget per minute
+MAX_INFLATE = 256 * 1024      # zlib@openssh.com: one packet may not inflate past OpenSSH's 256 KiB packet limit
+
+
+class _HeavyDH:
+    """Decoy-wide rate budget for 8192-bit Diffie-Hellman (pre-auth CPU)."""
+    lock, stamps = threading.Lock(), []
+
+    @classmethod
+    def take(cls):
+        now = time.monotonic()
+        with cls.lock:
+            cls.stamps[:] = [s for s in cls.stamps if now - s < 60]
+            if len(cls.stamps) >= HEAVY_DH_PER_MIN:
+                return False
+            cls.stamps.append(now)
+            return True
+
+
+def _short_x(p):
+    while True:
+        x = secrets.randbits(DH_EXP_BITS)
+        if 1 < x < (p - 1) // 2:
+            return x
+
+
+class _KexGroup18(KexGroup16SHA512):
+    name = "diffie-hellman-group18-sha512"
+    P = P18
+
+    def start_kex(self):
+        if self.transport.server_mode and not _HeavyDH.take():
+            raise paramiko.SSHException("group18 budget exhausted")
+        super().start_kex()
+
+    def _generate_x(self):
+        self.x = _short_x(self.P)
+
+
+class _KexGex(KexGexSHA256):
+    def _generate_x(self):
+        self.x = _short_x(self.p)
+
+
+class _Moduli(ModulusPack):
+    """No /etc/ssh/moduli in the image: the RFC 3526 groups 14/16/18, like sshd's fallback without a moduli file.
+    The 8192-bit group counts against the heavy-DH budget; over it the client gets the 4096-bit group (in range)."""
+
+    def __init__(self):
+        super().__init__()
+        self.pack = {2048: [(2, KexGroup14SHA256.P)], 4096: [(2, KexGroup16SHA512.P)], 8192: [(2, P18)]}
+
+    def get_modulus(self, min, prefer, max):
+        g, p = super().get_modulus(min, prefer, max)
+        if p == P18 and not _HeavyDH.take():
+            return 2, KexGroup16SHA512.P
+        return g, p
+
+
+class _Inflate(ZlibDecompressor):
+    def __call__(self, data):
+        out = self.z.decompress(data, MAX_INFLATE)
+        if self.z.unconsumed_tail:
+            raise paramiko.SSHException("compressed packet too large")
+        return out
+
+
+_MODULI = _Moduli()
+
+
+def openssh_algorithms(t):
+    """Make a server Transport negotiate like the stock OpenSSH sshd its banner claims (lists and order)."""
+    T = paramiko.Transport
+    t._kex_info = dict(T._kex_info, **{"diffie-hellman-group18-sha512": _KexGroup18,
+                                       "diffie-hellman-group-exchange-sha256": _KexGex})
+    if KexCurve25519.is_available():
+        t._kex_info["curve25519-sha256"] = KexCurve25519          # same method as the @libssh.org name (RFC 8731)
+    t._mac_info = dict(T._mac_info, **{"hmac-sha1-etm@openssh.com": {"class": hashlib.sha1, "size": 20}})
+    t._compression_info = dict(T._compression_info, **{"zlib@openssh.com": (ZlibCompressor, _Inflate)})
+    t._modulus_pack = _MODULI
+    so = t.get_security_options()
+    so.kex = tuple(k for k in SERVER_KEX if k in t._kex_info)
+    so.key_types = SERVER_HOSTKEYS
+    so.ciphers = SERVER_CIPHERS
+    so.digests = SERVER_MACS
+    so.compression = SERVER_COMPRESSION
+    return t
 
 
 class _Server(paramiko.ServerInterface):
@@ -116,573 +248,41 @@ class _Server(paramiko.ServerInterface):
         return True
 
 
-class FakeShell:
-    """Simulated bash: a small parser (quotes, $VAR/${VAR}/$(…), ;, &&, ||, |, redirections) over a
-    fixed set of fake commands. Nothing is ever executed; files are only read from the bait tree."""
+# The simulated bash (and the persona it shows) lives in fakeshell.py / linuxhost.py.
+from rpot.sensor.services.fakeshell import FakeShell  # noqa: E402,F401  (re-exported: tests and callers use ssh.FakeShell)
 
-    NET_DELAY = 1.5           # seconds before a (simulated) failed outbound connection gives up
 
-    def __init__(self, ctx, user, home_root, addr=None, port=None, session=None):
-        self.ctx, self.user = ctx, user
-        self.addr, self.port, self.session = addr, port, session
-        self.home = f"/home/{user}" if user != "root" else "/root"
-        self.cwd = self.home
-        self.home_root = home_root  # bait dir with home/<user> (and ftp/ = /srv/ftp on the backup role)
-        self.host = ctx.name.lower()
-        self.env = {"HOME": self.home, "USER": user, "LOGNAME": user, "SHELL": "/bin/bash", "HOSTNAME": self.host,
-                    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
-                    "TERM": "xterm-256color", "SHLVL": "1", "PWD": self.cwd}
-        self.rc = 0
-        self.vfs = {}             # files this session wrote with > / >> (memory only, never on disk; capped)
-
-    def prompt(self):
-        cwd = "~" + self.cwd[len(self.home):] if self.cwd.startswith(self.home) else self.cwd
-        return f"{self.user}@{self.host}:{cwd}$ "
-
-    def _real(self, path):
-        p = posixpath.normpath(posixpath.join(self.cwd, path))
-        if p.startswith("/home/"):
-            return safe_join(self.home_root, "home", p[len("/home/"):]), p
-        if p == "/srv/ftp" or p.startswith("/srv/ftp/"):     # backup role: SSH sees what FTP serves
-            ftp = os.path.join(self.home_root, "ftp")
-            if os.path.isdir(ftp):
-                return safe_join(ftp, p[len("/srv/ftp"):]), p
-        return None, p
-
-    # ---------------------------------------------------------------------------------- parsing
-    def _var(self, name):
-        if name == "?":
-            return str(self.rc)
-        if name == "$":
-            return "1290"
-        if name == "PWD":
-            return self.cwd
-        return self.env.get(name, "")
-
-    def _tokens(self, line, depth=0):
-        """→ list of ("w", word) / ("op", ";"|"&&"|"||"|"|") / ("r", (fd, op, target))."""
-        toks, i, n = [], 0, len(line)
-        word, has = [], False
-
-        def flush():
-            nonlocal word, has
-            if has:
-                toks.append(("w", "".join(word)))
-            word, has = [], False
-
-        def dollar(i):                       # at line[i] == "$" → (text, next index)
-            if i + 1 < n and line[i + 1] == "{":
-                j = line.find("}", i + 2)
-                if j > 0:
-                    return self._var(line[i + 2:j].split(":")[0]), j + 1
-            if i + 1 < n and line[i + 1] == "(":
-                lvl, j = 1, i + 2
-                while j < n and lvl:
-                    lvl += {"(": 1, ")": -1}.get(line[j], 0)
-                    j += 1
-                sub = self.run(line[i + 2:j - 1], depth + 1) if depth < 3 else ""
-                return sub.replace("\x04", "").rstrip("\n"), j
-            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*|[?$#0-9]", line[i + 1:])
-            if m:
-                return self._var(m.group(0)), i + 1 + len(m.group(0))
-            return "$", i + 1
-
-        while i < n:
-            c = line[i]
-            if c in " \t":
-                flush()
-                i += 1
-            elif c == "\\" and i + 1 < n:
-                word.append(line[i + 1]); has = True; i += 2
-            elif c == "'":
-                j = line.find("'", i + 1)
-                j = n if j < 0 else j
-                word.append(line[i + 1:j]); has = True; i = j + 1
-            elif c == '"':
-                i += 1
-                has = True
-                while i < n and line[i] != '"':
-                    if line[i] == "\\" and i + 1 < n and line[i + 1] in '"$\\`':
-                        word.append(line[i + 1]); i += 2
-                    elif line[i] == "$":
-                        t, i = dollar(i)
-                        word.append(t)
-                    else:
-                        word.append(line[i]); i += 1
-                i += 1
-            elif c == "$":
-                t, i = dollar(i)
-                word.append(t)
-                has = True
-            elif c == "#" and not has:
-                break
-            elif c == "`":
-                j = line.find("`", i + 1)
-                j = n if j < 0 else j
-                word.append(self.run(line[i + 1:j], depth + 1).replace("\x04", "").rstrip("\n") if depth < 3 else "")
-                has = True
-                i = j + 1
-            elif c in ";|&<>" or (c.isdigit() and not has and re.match(r"\d+[<>]", line[i:])):
-                flush()
-                if line.startswith("&>", i):                                   # &>file / &>>file
-                    m = re.match(r"&>>?\s*([^\s;|&<>]*)", line[i:])
-                    toks.append(("r", ("&", ">", m.group(1))))
-                    i += len(m.group(0))
-                elif c in ";|&":
-                    op = line[i:i + 2] if line[i:i + 2] in ("&&", "||") else c
-                    toks.append(("op", ";" if op == "&" else op))
-                    i += len(op)
-                else:                                                          # [n]> [n]>> [n]>&m [n]<
-                    m = re.match(r"(\d*)(>>|>&|>|<)\s*(&?\d+(?![^\s;|&<>])|[^\s;|&<>]*)", line[i:])
-                    toks.append(("r", (m.group(1) or ("0" if m.group(2) == "<" else "1"), m.group(2), m.group(3))))
-                    i += len(m.group(0))
-            else:
-                word.append(c); has = True; i += 1
-        flush()
-        return toks
-
-    @staticmethod
-    def _split(line):
-        """Split at top-level ; && || | & (quotes, $(…), `…` respected) → [(connector, [cmd, …])].
-        Words are expanded later, per command, so `X=1; echo $X` behaves like bash."""
-        lists, pipe, cur, i, n = [], [], [], 0, len(line)
-        conn, q, par, bq = ";", None, 0, False
-        while i < n:
-            c = line[i]
-            if c == "\\" and q != "'" and i + 1 < n:
-                cur.append(line[i:i + 2]); i += 2
-                continue
-            if q:
-                q = None if c == q else q
-            elif bq:
-                bq = c != "`"
-            elif c in "'\"":
-                q = c
-            elif c == "`":
-                bq = True
-            elif line.startswith("$(", i):
-                par += 1; cur.append("$("); i += 2
-                continue
-            elif c == ")" and par:
-                par -= 1
-            elif par:
-                pass
-            elif c == "#" and (not cur or cur[-1] in " \t"):
-                break
-            elif c in ";|&" and not (c == "&" and (line[i - 1:i] == ">" or line[i + 1:i + 2] == ">")):
-                op = line[i:i + 2] if line[i:i + 2] in ("&&", "||") else c
-                pipe.append("".join(cur)); cur = []
-                if op == "|":
-                    pass
-                else:
-                    lists.append((conn, pipe))
-                    conn, pipe = (";" if op == "&" else op), []
-                i += len(op)
-                continue
-            cur.append(c); i += 1
-        pipe.append("".join(cur))
-        lists.append((conn, pipe))
-        return [(cn, [x.strip() for x in p]) for cn, p in lists if any(x.strip() for x in p)]
-
-    def run(self, line, depth=0):
-        """Return output text for one command line (no execution, simulated). "\\x04" = logout."""
-        out = []
-        for conn, pipe in self._split(line.strip()[:4096]):
-            if (conn == "&&" and self.rc != 0) or (conn == "||" and self.rc == 0):
-                continue
-            stdin, o, e, rc = None, "", "", 0
-            for k, raw in enumerate(pipe):
-                try:
-                    toks = self._tokens(raw, depth)
-                except Exception:
-                    toks = [("w", x) for x in raw.split()]
-                o, e, rc = self._simple(toks, stdin)
-                if k < len(pipe) - 1:
-                    out.append(e)
-                    stdin = o
-            out.append(o + e)
-            self.rc = rc
-            if "\x04" in o:
-                break
-        return "".join(out)
-
-    def _simple(self, toks, stdin):
-        argv = [t[1] for t in toks if t[0] == "w"]
-        redirs = [t[1] for t in toks if t[0] == "r"]
-        assign = {}
-        while argv and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", argv[0]):        # VAR=value [cmd]
-            k, _, v = argv.pop(0).partition("=")
-            assign[k] = v
-        if not argv:
-            self.env.update(assign)
-        for fd, op, tgt in redirs:
-            if op == "<" and tgt == "/dev/null":
-                stdin = ""
-            elif op == "<" and tgt:
-                real, p = self._real(tgt.replace("~", self.home, 1))
-                if p in self.vfs:
-                    stdin = self.vfs[p]
-                elif real and os.path.isfile(real):
-                    stdin = open(real, "r", errors="replace").read()
-                else:
-                    return "", f"-bash: {tgt}: No such file or directory\n", 1
-        for fd, op, tgt in redirs:                   # bash opens the targets before running the command
-            p = posixpath.normpath(posixpath.join(self.cwd, tgt.replace("~", self.home, 1))) if tgt else ""
-            if op in (">", ">>") and not (p.startswith(("/dev/", "/tmp/")) or p.startswith(self.home + "/")):
-                return "", f"-bash: {tgt}: Permission denied\n", 1
-        if not argv:
-            return "", "", 0
-        try:
-            r = self._one(argv, stdin)
-        except Exception:
-            r = ("", "", 0)
-        o, e, rc = r if isinstance(r, tuple) else (r, "", 0)
-        dest = {"1": "out", "2": "err"}             # fd table, applied left to right like bash
-        files = {}                                  # target path → (append?) for the session file store
-        for fd, op, tgt in redirs:
-            if op == ">&" and tgt in ("1", "2"):
-                dest[fd] = dest[tgt]
-            elif op in (">", ">>", ">&"):
-                p = posixpath.normpath(posixpath.join(self.cwd, (tgt or "").replace("~", self.home, 1)))
-                key = "null" if (op == ">&" or p.startswith("/dev/")) else "f:" + p
-                if key != "null":
-                    files[key] = op == ">>"
-                for f in (("1", "2") if fd == "&" or op == ">&" else (fd,)):
-                    dest[f] = key
-        res = {"out": "", "err": "", "null": ""}
-        res.update({k: "" for k in files})
-        res[dest.get("1", "out")] += o
-        res[dest.get("2", "err")] += e
-        for k, app in files.items():                # `echo x > /tmp/f && cat /tmp/f` must work within the session
-            p = k[2:]
-            if p in self.vfs or (len(self.vfs) < 50 and sum(map(len, self.vfs.values())) < 65536):
-                self.vfs[p] = ((self.vfs.get(p, "") if app else "") + res[k])[-65536:]
-        return res["out"], res["err"], rc
-
-    # ---------------------------------------------------------------------------------- commands
-    def _one(self, argv, stdin=None):
-        c, a = argv[0], argv[1:]
-        os_ = self.ctx.os
-        ubuntu = "Ubuntu" in os_
-        if c in ("whoami",):
-            return self.user + "\n"
-        if c == "id":
-            if a and a[0] in ("-u", "-g"):
-                return "1001\n"
-            if a and a[0] in ("-un", "-nu", "-gn", "-ng"):
-                return self.user + "\n"
-            return f"uid=1001({self.user}) gid=1001({self.user}) groups=1001({self.user}),33(www-data)\n"
-        if c == "hostname":
-            return self.host + "\n"
-        if c == "pwd":
-            return self.cwd + "\n"
-        if c in ("true", ":"):
-            return "", "", 0
-        if c == "false":
-            return "", "", 1
-        if c == "uname":
-            k = "5.15.0-126-generic" if ubuntu else "6.1.0-27-amd64"
-            if "-a" in a:
-                return f"Linux {self.host} {k} #136-Ubuntu SMP x86_64 x86_64 x86_64 GNU/Linux\n" if ubuntu else \
-                    f"Linux {self.host} {k} #1 SMP PREEMPT_DYNAMIC Debian 6.1.115-1 x86_64 GNU/Linux\n"
-            if "-r" in a:
-                return k + "\n"
-            return "Linux\n"
-        if c == "cat" and a and a[0] in ("/etc/os-release", "/etc/issue"):
-            return f'PRETTY_NAME="{os_}"\nNAME="{os_.split()[0]}"\n'
-        if c == "cd":
-            target = a[0] if a else self.home
-            if target == "-":
-                target = self.env.get("OLDPWD", self.cwd)
-            target = target.replace("~", self.home, 1)
-            real, p = self._real(target)
-            if real and os.path.isdir(real) or p in ("/", "/tmp", "/var", "/var/www", "/etc", "/home", "/srv"):
-                self.env["OLDPWD"], self.cwd = self.cwd, p
-                return ""
-            return "", f"-bash: cd: {target}: No such file or directory\n", 1
-        if c in ("ls", "ll", "dir"):
-            targets = [x for x in a if not x.startswith("-")] or ["."]
-            outs, errs, rc = [], [], 0
-            for target in targets:
-                o, e = self._ls(c, a, target, len(targets) > 1)
-                outs.append(o)
-                errs.append(e)
-                rc = 2 if e else rc
-            return "\n".join(x for x in outs if x), "".join(errs), rc
-        if c in ("cat", "head", "tail", "less", "more"):
-            outs, errs, n, files = [], [], 10, []
-            it = iter(a)
-            for x in it:                                   # head -2 / head -n 2 / tail -n2
-                if x == "-n":
-                    x = "-" + next(it, "10")
-                if x.startswith("-n"):
-                    x = "-" + x[2:]
-                if x.startswith("-") and x[1:].isdigit():
-                    n = int(x[1:])
-                elif not x.startswith("-") or x == "-":
-                    files.append(x)
-            cut = lambda text: text if c not in ("head", "tail") else "".join(
-                (lambda ls: ls[:n] if c == "head" else (ls[-n:] if n else []))(text.splitlines(True)))
-            if not files:
-                return cut(stdin or "")
-            for f in files:
-                if f == "-":
-                    outs.append(cut(stdin or ""))
-                    continue
-                real, p = self._real(f.replace("~", self.home, 1))
-                if p in self.vfs:                          # written earlier in this session
-                    outs.append(cut(self.vfs[p]))
-                elif real and os.path.isfile(real):
-                    self.ctx.emit("file.read", self.addr, self.port, "ssh", self.session, path=p, username=self.user)
-                    outs.append(cut(open(real, "r", errors="replace").read()))
-                elif real and os.path.isdir(real):
-                    errs.append(f"{c}: {f}: Is a directory\n")
-                elif p == "/etc/passwd":
-                    outs.append(cut("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
-                                    "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n"
-                                    f"{self.user}:x:1001:1001::{self.home}:/bin/bash\n"))
-                elif p == "/etc/hostname":
-                    outs.append(self.host + "\n")
-                elif p == "/etc/shadow":
-                    errs.append(f"{c}: /etc/shadow: Permission denied\n")
-                else:
-                    errs.append(f"{c}: {f}: No such file or directory\n")
-            return "".join(outs), "".join(errs), 1 if errs else 0
-        if c == "grep":
-            return self._grep(a, stdin)
-        if c == "wc":
-            return self._wc(a, stdin)
-        if c in ("sort", "uniq"):
-            lines = (stdin or "").splitlines()
-            if c == "sort":
-                lines = sorted(lines, reverse="-r" in a)
-            else:
-                lines = [x for i, x in enumerate(lines) if i == 0 or x != lines[i - 1]]
-            return "".join(x + "\n" for x in lines)
-        if c in ("env", "printenv"):
-            if c == "printenv" and a:
-                v = [self._var(x) for x in a if x in self.env or x == "PWD"]
-                return "".join(x + "\n" for x in v), "", 0 if v else 1
-            return "".join(f"{k}={self._var(k)}\n" for k in self.env)
-        if c == "export":
-            for x in a:
-                k, eq, v = x.partition("=")
-                if eq and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
-                    self.env[k] = v
-            return ""
-        if c == "unset":
-            for x in a:
-                if x not in ("HOME", "USER", "PATH"):
-                    self.env.pop(x, None)
-            return ""
-        if c in ("ifconfig", "ip"):
-            ip = self.ctx.em.sensor_ip
-            return (f"2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP\n"
-                    f"    inet {ip}/24 brd {'.'.join(ip.split('.')[:3])}.255 scope global eth0\n")
-        if c == "ps":
-            return self._ps(a)
-        if c in ("w", "who", "uptime"):
-            return self._uptime()
-        if c in ("sudo",):
-            return "", f"[sudo] password for {self.user}: \nSorry, user {self.user} may not run sudo on {self.host}.\n", 1
-        if c in ("wget", "curl"):
-            return self._fetch(c, a, argv)
-        if c == "du":
-            return self._du(a)
-        if c in ("echo",):
-            nl = "\n"
-            while a and a[0] in ("-n", "-e", "-ne", "-en"):
-                nl = "" if "n" in a[0] else nl
-                a = a[1:]
-            return " ".join(a) + nl
-        if c in ("which", "type", "command"):
-            known = {"ls", "cat", "id", "ps", "grep", "curl", "wget", "bash", "sh", "python3", "uname", "head", "tail", "wc"}
-            names = [x for x in a if not x.startswith("-")]
-            return "".join(f"/usr/bin/{x}\n" for x in names if x in known), "", 0 if all(x in known for x in names) else 1
-        if c in ("exit", "logout"):
-            return "\x04"
-        if c in ("history", "clear", "unalias", "alias"):
-            return ""
-        return "", f"-bash: {c}: command not found\n", 127
-
-    def _ls(self, c, a, target, header):
-        real, p = self._real(target.replace("~", self.home, 1))
-        head = f"{target}:\n" if header else ""
-        if real and os.path.isdir(real):
-            names = sorted(os.listdir(real))
-            if not any(x.startswith("-") and "a" in x for x in a):
-                names = [n for n in names if not n.startswith(".")]
-            if c == "ll" or any(x.startswith("-") and "l" in x for x in a):
-                lines = []
-                for n in names:
-                    st = os.stat(os.path.join(real, n))
-                    d = os.path.isdir(os.path.join(real, n))
-                    lines.append(f"{'drwxr-xr-x' if d else '-rw-r--r--'} 1 {self.user} {self.user} {st.st_size:>6} "
-                                 f"{time.strftime('%b %d %H:%M', time.localtime(st.st_mtime))} {n}")
-                return head + f"total {len(lines) * 4}\n" + "\n".join(lines) + ("\n" if lines else ""), ""
-            return head + "  ".join(names) + ("\n" if names else ""), ""
-        if real and os.path.isfile(real):
-            return target + "\n", ""
-        if p == "/":
-            return head + "bin  boot  dev  etc  home  lib  media  mnt  opt  proc  root  run  sbin  srv  sys  tmp  usr  var\n", ""
-        if p == "/home":
-            d = safe_join(self.home_root, "home")
-            return (head + "  ".join(sorted(os.listdir(d))) + "\n" if d and os.path.isdir(d) else ""), ""
-        if p == "/srv":
-            return head + ("ftp\n" if os.path.isdir(os.path.join(self.home_root, "ftp")) else ""), ""
-        if p in ("/tmp", "/var/www", "/var"):
-            return head, ""
-        return "", f"{'ls' if c != 'dir' else 'dir'}: cannot access '{target}': No such file or directory\n"
-
-    def _grep(self, a, stdin):
-        flags, pat, files, it = set(), None, [], iter(a)
-        for x in it:
-            if x in ("-e", "--regexp"):
-                pat = next(it, "")
-            elif x.startswith("-") and len(x) > 1 and pat is None:
-                flags.update(x[1:])
-            elif pat is None:
-                pat = x
-            else:
-                files.append(x)
-        if pat is None:
-            return "", "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n", 2
-        try:
-            rx = re.compile(pat[:200], re.I if "i" in flags else 0)
-        except re.error:
-            rx = re.compile(re.escape(pat[:200]), re.I if "i" in flags else 0)
-        srcs, errs = [], ""
-        if not files:
-            srcs.append(("", stdin or ""))
-        for f in files:
-            real, p = self._real(f.replace("~", self.home, 1))
-            if real and os.path.isfile(real):
-                self.ctx.emit("file.read", self.addr, self.port, "ssh", self.session, path=p, username=self.user)
-                srcs.append((f, open(real, "r", errors="replace").read()))
-            else:
-                errs += f"grep: {f}: No such file or directory\n"
-        out, hits = [], 0
-        for name, text in srcs:
-            k = 0
-            for i, line in enumerate(text.splitlines(), 1):
-                if bool(rx.search(line)) != ("v" in flags):
-                    k += 1
-                    if "c" not in flags and "l" not in flags:
-                        out.append((f"{name}:" if len(files) > 1 else "") + (f"{i}:" if "n" in flags else "") + line + "\n")
-            if "c" in flags:
-                out.append((f"{name}:" if len(files) > 1 else "") + f"{k}\n")
-            elif "l" in flags and k:
-                out.append(f"{name or '(standard input)'}\n")
-            hits += k
-        return "".join(out), errs, 0 if hits else (2 if errs else 1)
-
-    def _wc(self, a, stdin):
-        flags = "".join(x[1:] for x in a if x.startswith("-")) or "lwc"
-        files = [x for x in a if not x.startswith("-")]
-        srcs = [("", stdin or "")] if not files else []
-        for f in files:
-            real, _ = self._real(f.replace("~", self.home, 1))
-            if real and os.path.isfile(real):
-                srcs.append((f, open(real, "r", errors="replace").read()))
-            else:
-                return "", f"wc: {f}: No such file or directory\n", 1
-        out = []
-        for name, t in srcs:
-            nums = [n for k, n in (("l", t.count("\n")), ("w", len(t.split())), ("c", len(t.encode()))) if k in flags]
-            w = 1 if len(nums) == 1 and not name else 7
-            out.append(" ".join(f"{n:>{w}}" for n in nums) + (f" {name}" if name else "") + "\n")
-        return "".join(out)
-
-    def _boot(self):
-        bt = getattr(self.ctx, "boot_time", None)
-        return bt() if callable(bt) else time.time() - 41 * 86400 - 3 * 3600
-
-    def _uptime(self):
-        up = int(time.time() - self._boot())
-        d, h, m = up // 86400, up % 86400 // 3600, up % 3600 // 60
-        return f" {time.strftime('%H:%M:%S')} up {d} days, {h:2d}:{m:02d},  1 user,  load average: 0.08, 0.05, 0.01\n"
-
-    def _ps(self, a):
-        role = str((getattr(self.ctx, "role", None) or {}).get("id", ""))
-        boot = self._boot()
-        start = time.strftime("%b%d", time.localtime(boot))
-        procs = [("root", 1, "/sbin/init"), ("root", 412, "/lib/systemd/systemd-journald"),
-                 ("systemd+", 598, "/lib/systemd/systemd-resolved"), ("root", 612, "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups"),
-                 ("root", 640, "/usr/sbin/cron -f"), ("syslog", 655, "/usr/sbin/rsyslogd -n -iNONE")]
-        if "web" in role:
-            procs += [("root", 844, "/usr/sbin/apache2 -k start"), ("www-data", 851, "/usr/sbin/apache2 -k start"),
-                      ("mysql", 902, "/usr/sbin/mysqld")]
-        if "ftp" in role or "backup" in role:
-            procs += [("root", 731, "/usr/sbin/vsftpd /etc/vsftpd.conf")]
-        if "dns" in role:
-            procs += [("bind", 760, "/usr/sbin/named -f -u bind")]
-        procs += [("root", 1288, f"sshd: {self.user} [priv]"), (self.user, 1289, f"sshd: {self.user}@pts/0"),
-                  (self.user, 1290, "-bash"), (self.user, 1342, "ps " + " ".join(a))]
-        mine = lambda u: u == self.user
-        if any("a" in x or "e" in x for x in a):
-            if any("u" in x for x in a):
-                out = ["USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND"]
-                for u, pid, cmd in procs:
-                    tty = "pts/0" if mine(u) else "?"
-                    st = time.strftime("%H:%M") if mine(u) else start
-                    out.append(f"{u:<8} {pid:>7}  0.0  {0.1 if pid < 1000 else 0.0:.1f} {pid * 97 % 200000 + 5000:>6} "
-                               f"{pid * 31 % 20000 + 1200:>5} {tty:<8} {'Ss' if pid < 1000 else 'S'}    {st:<5}   0:00 {cmd}")
-                return "\n".join(out) + "\n"
-            out = ["UID          PID    PPID  C STIME TTY          TIME CMD"]
-            for u, pid, cmd in procs:
-                out.append(f"{u:<8} {pid:>8} {1 if pid > 1 else 0:>7}  0 {start if not mine(u) else time.strftime('%H:%M'):<5} "
-                           f"{'pts/0' if mine(u) else '?':<12} 00:00:00 {cmd}")
-            return "\n".join(out) + "\n"
-        return ("    PID TTY          TIME CMD\n   1290 pts/0    00:00:00 bash\n"
-                f"   1342 pts/0    00:00:00 ps\n")
-
-    def _fetch(self, c, a, argv):
-        """wget/curl: URL recorded (ssh.download), never fetched. A literal IP fails to connect after a short
-        delay (egress filtered), a host name does not resolve (no DNS for the decoy) — as a locked-down server."""
-        import ipaddress
-        from urllib.parse import urlsplit
-        cmd = " ".join(argv)
-        urls = [x for x in a if re.match(r"(https?|ftp)://", x)] or [x for x in a if not x.startswith("-") and "." in x][:1]
-        self.ctx.emit("ssh.download", self.addr, self.port, "ssh", self.session, urls=urls, cmd=cmd[:500])
-        if not urls:
-            return "", (f"{c}: missing URL\n" if c == "wget" else "curl: try 'curl --help' for more information\n"), 2
-        u = urls[0] if "://" in urls[0] else "http://" + urls[0]
-        sp = urlsplit(u)
-        host = sp.hostname or ""
-        port = sp.port or {"https": 443, "ftp": 21}.get(sp.scheme, 80)
-        try:
-            ipaddress.ip_address(host)
-            literal = True
-        except ValueError:
-            literal = False
-        silent = c == "curl" and any(x.startswith("-") and not x.startswith("--") and "s" in x and "S" not in x for x in a)
-        if literal:
-            time.sleep(self.NET_DELAY)
-            ms = int(self.NET_DELAY * 1000) + 3
-            if c == "curl":
-                return "", "" if silent else f"curl: (7) Failed to connect to {host} port {port} after {ms} ms: Couldn't connect to server\n", 7
-            return "", (f"--{time.strftime('%Y-%m-%d %H:%M:%S')}--  {u}\nConnecting to {host}:{port}... "
-                        "failed: Connection timed out.\nRetrying.\n\n"), 4
-        if c == "curl":
-            return "", "" if silent else f"curl: (6) Could not resolve host: {host}\n", 6
-        return "", (f"--{time.strftime('%Y-%m-%d %H:%M:%S')}--  {u}\nResolving {host} ({host})... failed: "
-                    f"Temporary failure in name resolution.\nwget: unable to resolve host address ‘{host}’\n"), 4
-
-    def _du(self, a):
-        targets = [x for x in a if not x.startswith("-")] or ["."]
-        h = any("h" in x for x in a if x.startswith("-"))
-        out, err = [], ""
-        for t in targets:
-            real, p = self._real(t.replace("~", self.home, 1))
-            if not real or not os.path.exists(real):
-                err += f"du: cannot access '{t}': No such file or directory\n"
-                continue
-            size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(real) for f in fs) if os.path.isdir(real) \
-                else os.path.getsize(real)
-            kb = max(4, (size + 1023) // 1024)
-            out.append(f"{(str(kb) + 'K') if h and kb < 1024 else (f'{kb / 1024:.1f}M' if h else kb)}\t{t}\n")
-        return "".join(out), err, 1 if err else 0
-
+def motd(sh):
+    """Login banner of the persona: Ubuntu's update-motd (no network: no news/ESM lines), Debian's static motd."""
+    h = sh.H
+    last = time.strftime('%a %b %d %H:%M:%S %Y', time.gmtime(sh.t0 - 86400 * 3))
+    if h.debian:
+        return (f"Linux {sh.host} {h.d['kernel']} {h.d['kver']} x86_64\r\n\r\n"
+                "The programs included with the Debian GNU/Linux system are free software;\r\n"
+                "the exact distribution terms for each program are described in the\r\n"
+                "individual files in /usr/share/doc/*/copyright.\r\n\r\n"
+                "Debian GNU/Linux comes with ABSOLUTELY NO WARRANTY, to the extent\r\n"
+                f"permitted by applicable law.\r\nLast login: {last} from 10.0.1.15\r\n")
+    t, used, *_ = h.mem()
+    st, su, _ = h.swap()
+    disk = next((m for m in h.mounts(sh.uid) if m[5] == "/"), None)
+    la = h.loadavg()
+    procs = len(sh._procs(sh.pid_next, "ps"))
+    now = time.gmtime()
+    return (f"Welcome to {h.pretty()} (GNU/Linux {h.d['kernel']} x86_64)\r\n\r\n"
+            " * Documentation:  https://help.ubuntu.com\r\n * Management:     https://landscape.canonical.com\r\n"
+            " * Support:        https://ubuntu.com/pro\r\n\r\n"
+            f" System information as of {time.strftime('%a %b ', now)}{now.tm_mday:>2} {time.strftime('%I:%M:%S %p UTC %Y', now)}\r\n\r\n"
+            f"  System load:  {la[0]:<18.2f}Processes:               {procs}\r\n"
+            f"  Usage of /:   {('%.1f%% of %.2fGB' % (disk[3] * 100.0 / disk[2], disk[2] / 1048576.0)):<18}"
+            f"Users logged in:         0\r\n"
+            f"  Memory usage: {str(round(used * 100.0 / t)) + '%':<18}IPv4 address for {sh.iface()}: {h.ip()}\r\n"
+            f"  Swap usage:   {str(round(su * 100.0 / st)) + '%' if st else '0%'}\r\n\r\n"
+            "Expanded Security Maintenance for Applications is not enabled.\r\n\r\n"
+            "0 updates can be applied immediately.\r\n\r\n"
+            "Enable ESM Apps to receive additional future security updates.\r\n"
+            "See https://ubuntu.com/esm or run: sudo pro status\r\n\r\n\r\n"
+            f"Last login: {last} from 10.0.1.15\r\n")
 
 
 ACCEPT_WAIT = 60   # seconds to wait for another channel; an open shell keeps the connection regardless
@@ -720,6 +320,7 @@ def start_ssh(ctx, svc):
     def h(conn, addr, session):
         t = paramiko.Transport(conn)
         t.local_version = banner
+        openssh_algorithms(t)
         for k in hostkeys:            # like a real OpenSSH: ed25519 + ecdsa + rsa
             t.add_server_key(k)
         srv = _Server(ctx, addr, port, session)
@@ -759,13 +360,16 @@ def start_ssh(ctx, svc):
         while not r["event"].wait(0.2) and time.monotonic() < end and not chan.closed and srv_active(chan):
             pass
         try:
-            if r["exec"] is not None:
+            if r["exec"] is not None:                 # `ssh host cmd`: no terminal, real exit status
                 ctx.emit("cmd.exec", addr, port, "ssh", session, cmd=r["exec"], username=srv.user)
-                chan.sendall(sh.run(r["exec"]).replace("\x04", "").replace("\n", "\r\n"))
-                chan.send_exit_status(0)
+                sh.tty = False
+                out = sh.run(r["exec"])
+                sh.pending = None
+                chan.sendall(out.replace("\x04", "").replace("\n", "\r\n"))
+                chan.send_exit_status(sh.rc & 0xff)
                 return
-            motd = f"{ctx.os} (GNU/Linux 5.15.0-126-generic x86_64)" if "Ubuntu" in ctx.os else ctx.os
-            chan.sendall(f"Welcome to {motd}\r\n\r\nLast login: {time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(time.time() - 86400 * 3))} from 10.0.1.15\r\n")
+            sh.tty = True
+            chan.sendall(motd(sh))
             buf = ""
             chan.sendall(sh.prompt())
             chan.settimeout(300)
@@ -774,7 +378,16 @@ def start_ssh(ctx, svc):
                 if not data:
                     break
                 for ch in data.decode("utf-8", "replace"):
-                    if ch in ("\r", "\n"):
+                    if ch in ("\r", "\n") and sh.pending:   # password prompt: not echoed, not a command
+                        chan.sendall("\r\n")
+                        line, buf = buf, ""
+                        out = sh.answer(line)
+                        chan.sendall(out.replace("\n", "\r\n"))
+                        if "\x04" in out:
+                            return
+                        if not sh.pending:
+                            chan.sendall(sh.prompt())
+                    elif ch in ("\r", "\n"):
                         chan.sendall("\r\n")
                         line = buf.strip()
                         buf = ""
@@ -785,19 +398,26 @@ def start_ssh(ctx, svc):
                                 chan.sendall(out.split("\x04", 1)[0].replace("\n", "\r\n") + "logout\r\n")
                                 return
                             chan.sendall(out.replace("\n", "\r\n"))
+                            if sh.pending:
+                                continue
                         chan.sendall(sh.prompt())
                     elif ch in ("\x7f", "\x08"):
                         if buf:
                             buf = buf[:-1]
-                            chan.sendall("\b \b")
+                            if not sh.pending:
+                                chan.sendall("\b \b")
                     elif ch == "\x03":
                         buf = ""
+                        if sh.pending:
+                            sh.pending = None
+                            sh.rc = 1
                         chan.sendall("^C\r\n" + sh.prompt())
                     elif ch == "\x04":
                         return
                     elif ch >= " " or ch == "\t":
                         buf += ch
-                        chan.sendall(ch)
+                        if not sh.pending:
+                            chan.sendall(ch)
                         if len(buf) > 4096:
                             buf = buf[:4096]
         except Exception:

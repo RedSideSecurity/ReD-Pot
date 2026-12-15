@@ -5,6 +5,7 @@
 <header class="top">
   <img class="logo" src="/static/brand/rpot-logo-dark.svg" alt="ReD-Pot by RedSide Security">
   <span class="edition" id="edition" hidden></span>
+  <span class="version" id="version" hidden></span>
   <nav class="tabs" id="tabs">
     <button data-v="overview" class="on">Overview</button>
     <button data-v="worldmap">Attack map</button>
@@ -20,6 +21,7 @@
       <option value="168">Last 7 days</option><option value="720">Last 30 days</option>
     </select>
     <span class="live" id="live"><i></i><span>live</span></span>
+    <a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="ReD-Pot Enterprise: available in ReD-Pot Enterprise">Enterprise</a>
     <a class="btn" href="/wall" target="_blank" rel="noopener" title="Open the full-screen attack map for big screens in a new tab">⛶ Wall</a>
     <form method="post" action="/logout" style="margin:0"><button class="btn" type="submit">Sign out</button></form>
   </div>
@@ -35,6 +37,8 @@
   <div class="offline-banner" id="offline" hidden></div>
   <div class="offline-banner" id="jserr" hidden></div>
   <div class="offline-banner warn" id="clockwarn" hidden></div>
+  <div class="offline-banner warn" id="busy" role="status" hidden></div>
+  <div class="sysnotes" id="sysnotes" role="status" hidden></div>
   <div class="offline-banner boot" id="bootfail"><b>⚠ The console did not start</b> — a script failed to load (network
     error, proxy or browser extension). Reload the page (Ctrl+F5); if this stays, check the manager log.</div>
   <section class="view on" id="v-overview">
@@ -52,6 +56,7 @@
             <button class="btn" id="gfit" title="Fit graph">Fit</button>
           </div>
         </div>
+        <div class="mapnote" id="gfold" role="status" hidden></div>
         <div class="muted" id="gtrunc" hidden>Too many source/decoy pairs in this range: only the first 20,000 are shown. Choose a shorter range or a higher severity.</div>
         <div id="graph"></div>
       </div>
@@ -70,7 +75,9 @@
           <div class="sp"><a class="btn" id="wallbtn" href="/wall" target="_blank" rel="noopener" title="Open the full-screen wall display in a new tab">⛶ Wall mode</a>
             <select id="wmin" title="Minimum severity shown">
             <option value="1" selected>All (L1+)</option><option value="2">Interaction (L2+)</option>
-            <option value="3">Intent (L3+)</option><option value="4">Compromise (L4+)</option></select></div></div>
+            <option value="3">Intent (L3+)</option><option value="4">Compromise (L4+)</option></select>
+            <span class="eefeat">Country filter</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="Country filter: available in ReD-Pot Enterprise">Available in Enterprise</a></div></div>
+        <div class="mapnote" id="wfold" role="status" hidden></div>
         <div class="wwrap"><canvas id="wmap"></canvas><div id="wtip" class="wtip"></div></div>
         <div class="legend" style="padding:8px 14px">
           <span><i style="background:#6f6f78"></i>touch</span><span><i style="background:#e3b341"></i>interaction</span>
@@ -99,27 +106,34 @@
         <span class="muted" title="Dates are whole UTC days; To is included">UTC</span>
         <button class="btn" id="xbtn" type="button" title="Download incidents and alert records in this date range as JSON">Export JSON</button>
       </div>
+      <span class="eebox"><span class="eefeat">Alert rules and notifications</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="Alert rules and notifications: available in ReD-Pot Enterprise">Available in Enterprise</a></span>
     </div>
     <div class="err xerr" id="xerr" role="alert"></div>
-    <div class="card tablewrap"><table id="t-inc"></table></div>
+    <div class="card tablewrap"><table id="t-inc"></table>
+      <div class="pager" id="pg-inc"><span class="pnote muted"></span><button class="btn pmore" type="button" hidden>Load more</button><button class="btn ptop" type="button" hidden>Back to newest</button></div></div>
   </section>
 
-  <section class="view" id="v-hosts"><div class="card tablewrap"><table id="t-hosts"></table></div></section>
+  <section class="view" id="v-hosts"><div class="card tablewrap"><table id="t-hosts"></table>
+    <div class="pager" id="pg-hosts"><span class="pnote muted"></span><button class="btn pmore" type="button" hidden>Load more</button><button class="btn ptop" type="button" hidden>Back to newest</button></div></div></section>
 
   <section class="view" id="v-events">
     <div class="toolbar">
       <select id="emin"><option value="0">All events</option><option value="2">L2+</option><option value="3" selected>L3+</option><option value="4">L4+</option></select>
-      <input type="text" id="esrc" placeholder="Filter source IP">
+      <input type="text" id="esrc" placeholder="Filter source IP" maxlength="64">
+      <span class="eebox"><span class="eefeat">Full-text search over all events</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="Full-text search over all events: available in ReD-Pot Enterprise">Available in Enterprise</a></span>
     </div>
-    <div class="card tablewrap"><table id="t-ev"></table></div>
+    <div class="card tablewrap"><table id="t-ev"></table>
+      <div class="pager" id="pg-ev"><span class="pnote muted"></span><button class="btn pmore" type="button" hidden>Load more</button><button class="btn ptop" type="button" hidden>Back to newest</button></div></div>
   </section>
 
   <section class="view" id="v-deception">
     <p class="muted" style="margin-top:0">Your decoy servers and the baits planted on them. Nobody has a reason to touch any of this,
-      so every hit is meaningful. A used bait raises an <b>L5 honeytoken</b> incident that names where it was stolen from.</p>
+      so every hit is meaningful. A used bait raises an <b>L5 honeytoken</b> incident that names where it was stolen from.
+      <span class="eebox"><span class="eefeat">Decoy personas (your own host names, banners and shares)</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="Decoy personas (your own host names, banners and shares): available in ReD-Pot Enterprise">Available in Enterprise</a></span></p>
+    <p class="muted noisesum" id="noisesum" hidden></p>
     <div class="sgrid" id="sgrid"></div>
     <div class="card" style="margin-top:16px"><div class="hd"><h3>Add a sensor (another server)</h3>
-      <div class="sp"><span class="slots" id="fslots"></span><span class="muted">one-time join command, valid 24 h</span></div></div>
+      <div class="sp"><span class="slots" id="fslots"></span><span class="eebox"><span class="eefeat">More decoys</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="More decoys: available in ReD-Pot Enterprise">Available in Enterprise</a></span><span class="eebox"><span class="eefeat">Offline event buffering on remote sensors</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="Offline event buffering on remote sensors: available in ReD-Pot Enterprise">Available in Enterprise</a></span><span class="muted">one-time join command, valid 24 h</span></div></div>
       <div class="bd">
         <div class="toolbar">
           <input type="text" id="fname" placeholder="Host name, e.g. ARB-FS-03" maxlength="15">
@@ -140,6 +154,9 @@
         </div>
         <div id="fleet" style="margin-top:12px"></div>
       </div></div>
+    <div class="card" style="margin-top:16px"><div class="hd"><h3>Data retention and storage</h3><div class="sp"><span class="muted">read-only</span></div></div>
+      <div class="bd"><div id="retention"></div>
+        <div class="eerow"><span class="eefeat">Per-type retention, retention and TLS certificates edited in the console</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="Per-type retention, retention and TLS certificates edited in the console: available in ReD-Pot Enterprise">Available in Enterprise</a> <span class="eefeat">Disk guard (keeps evidence when the disk fills)</span><a class="eepill" href="https://redpot.redside.io/" target="_blank" rel="noopener noreferrer" title="Disk guard (keeps evidence when the disk fills): available in ReD-Pot Enterprise">Available in Enterprise</a></div></div></div>
     <div class="card" style="margin-top:16px"><div class="hd"><h3>All baits</h3><div class="sp"><span class="muted" id="baitsum"></span></div></div>
       <div class="tablewrap"><table id="t-baits"></table></div></div>
   </section>

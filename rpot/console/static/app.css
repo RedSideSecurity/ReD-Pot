@@ -230,3 +230,37 @@ input[type=date]{background:var(--panel2);color:var(--text);border:1px solid var
 .fnote{margin:8px 0 0;font-size:12px;color:var(--muted)}
 .xerr{margin:-4px 0 10px}
 .xerr:empty{display:none}
+
+/* CE 1.0.2: version, busy/state notices, paging, map notes, noise counts, retention card */
+.top .version{font-size:11px;font-weight:600;color:var(--dim);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.sysnotes{display:flex;flex-direction:column;gap:6px;margin:0 0 14px}
+.sysnotes[hidden]{display:none}
+.sysnote{padding:8px 14px;border:1px solid var(--line2);border-left:4px solid #6f9cff;border-radius:7px;background:var(--panel);font-size:13px}
+.sysnote.warn{border-left-color:#e3b341;background:rgba(227,179,65,.08)}
+.sysnote.bad{border-left-color:var(--red);background:rgba(241,44,53,.10)}
+.pager{display:flex;align-items:center;gap:10px;padding:10px 12px;border-top:1px solid var(--line);flex-wrap:wrap}
+.pager .pnote{font-size:12.5px;margin-right:auto}
+.pager .btn[hidden]{display:none}
+.mapnote{margin:6px 14px;padding:6px 10px;border-left:3px solid #e3b341;color:#f3e2b8;font-size:12.5px;background:rgba(227,179,65,.06)}
+.mapnote[hidden]{display:none}
+.noise{font-size:12.5px;color:var(--muted);margin-top:4px}
+.noisesum[hidden]{display:none}
+.warntxt{color:var(--l2)}
+.dsec{font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+.dsec .tlcount{text-transform:none;font-weight:400}
+.dsub{margin-top:6px}
+.dtitle{font-size:15px;margin-top:0}
+.prewrap{white-space:pre-wrap}
+.small{font-size:11px}
+.srow{margin:8px 0}
+.bpath{font-size:11.5px;margin:-2px 0 6px}
+#retention .kv{margin-bottom:8px;grid-template-columns:200px 1fr}
+
+/* "Available in Enterprise" pills: gray, plain links, never on the wall / kiosk */
+.eepill{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid var(--line2);background:var(--panel2);
+  color:var(--muted);font-size:11px;font-weight:600;text-decoration:none;white-space:nowrap;vertical-align:middle}
+.eepill:hover{color:var(--text);border-color:var(--dim)}
+.eebox{display:inline-flex;align-items:center;gap:6px}
+.eefeat{font-size:12px;color:var(--dim);margin-left:6px}
+.eerow{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin-top:6px}
+body.wall .eepill,body.wall .eefeat,body.wall .eebox,body.wall .eerow,body.wall .version,body.wall .sysnotes,body.wall .mapnote{display:none!important}

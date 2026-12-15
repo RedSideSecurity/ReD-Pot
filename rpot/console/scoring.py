@@ -26,6 +26,23 @@ BASE = {
     "honeytoken.attempt": 4, "cldap.ping": 2, "nbns.query": 1, "ntp.query": 1,
 }
 
+# Decoy flood gate (rpot/common/events.FloodGate) and its counts-only summaries (sensor.sampled).
+SAMPLED_MAX = 10 ** 6       # one sensor.sampled counts at most this many events
+SAMPLED_TOP = 8             # top source blocks per summary
+SAMPLED_L3 = 16             # suppressed L3+ source blocks per summary (console caps the same)
+# types whose BASE is below 3 but which score() can lift to 3 (keep in step with score(); a test probes them)
+MAY_REACH_L3 = frozenset({"rdp.connect", "smb.tree"})
+
+
+def gate_level(t):
+    """The highest level an event of type t can get (BASE, or 3 for MAY_REACH_L3)."""
+    lvl = BASE.get(t, 0)
+    return max(lvl, 3) if t in MAY_REACH_L3 else lvl
+
+
+L3_TYPES = frozenset(t for t in BASE if gate_level(t) >= 3)
+GATE_L3 = L3_TYPES
+
 # windows (seconds) and thresholds for escalation
 SCAN_WINDOW, SCAN_PORTS = 600, 5
 # B4 (RC-23): a decoy role with fewer than SCAN_PORTS ports (file server: 135/139/445/3389) can never reach
@@ -156,13 +173,51 @@ def top_holders(d, n=3):
     return "; ".join(out) or "unknown"
 
 
+def _count(v, cap=SAMPLED_MAX):
+    return min(max(v, 0), cap) if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def sampled_data(d):
+    """A decoy's `sensor.sampled` data in its fixed shape {type, suppressed, first_ts, last_ts, top: [[block, n]] <= 8,
+    other[, l3: [[block, n]] <= 16]}: counts are ints in 0..SAMPLED_MAX, strings capped. Lists are capped FIRST, then
+    invalid rows dropped, so the work stays O(cap) whatever a sensor sends; dropped rows are not moved into `other`."""
+    d = d if isinstance(d, dict) else {}
+    top = []
+    for r in (d.get("top") if isinstance(d.get("top"), list) else [])[:SAMPLED_TOP]:
+        if isinstance(r, (list, tuple)) and len(r) == 2 and isinstance(r[0], str):
+            top.append([r[0][:64], _count(r[1])])
+    ts = [str(d[k])[:40] if isinstance(d.get(k), str) else None for k in ("first_ts", "last_ts")]
+    out = {"type": str(d.get("type") or "")[:64], "suppressed": _count(d.get("suppressed")),
+           "first_ts": ts[0], "last_ts": ts[1], "top": top, "other": _count(d.get("other"))}
+    if isinstance(d.get("l3"), list):
+        out["l3"] = [[r[0][:64], _count(r[1])] for r in d["l3"][:SAMPLED_L3]
+                     if isinstance(r, (list, tuple)) and len(r) == 2 and isinstance(r[0], str)]
+    return out
+
+
 def describe(ev):
     """One-line human description of an event (used for incident titles, alerts, timeline)."""
     t, d, s = ev.get("type"), ev.get("data") or {}, ev.get("sensor") or "?"
+    if t == "sensor.sampled":
+        if d.get("secret"):                # RC-89: a bait secret used over UDP, over the per-account cap
+            top = d.get("top") if isinstance(d.get("top"), list) else []
+            who = ", ".join(str(r[0])[:45] for r in top[:3] if isinstance(r, list) and r)
+            return (f"Bait secret used on {s} over UDP: {d.get('suppressed', 0)} {d.get('type') or '?'} events counted, "
+                    f"not stored (per-account flood cap; source addresses unverified)" + (f", top sources {who}" if who else ""))
+        if d.get("source_block"):          # per-source incident line for suppressed L3+ activity
+            return (f"Flood gate on {s}: {d.get('suppressed', 0)} {d.get('type') or '?'} events from "
+                    f"{d['source_block']} counted, not stored")
+        top = d.get("top") if isinstance(d.get("top"), list) else []
+        who = f", top source {top[0][0]}" if top and isinstance(top[0], list) and top[0] else ""
+        return f"Flood gate on {s}: {d.get('suppressed', 0)} {d.get('type') or '?'} events counted, not sent{who}"
     port = ev.get("dst_port")
     u = d.get("username") or d.get("user")
     if t == "honeytoken.used":
-        how = "successful login" if d.get("success") else ("correct password, logon refused" if d.get("password_ok") else "attempt")
+        how = ("successful login" if d.get("success") else
+               "correct password, no ticket issued (UDP)" if d.get("no_ticket") else
+               "correct password, logon refused" if d.get("password_ok") else "attempt")
+        if d.get("transport") == "udp":    # RC-89: a UDP source address can be forged; the secret use is real
+            how += "; source address unverified (UDP)"
         return f"Honeytoken used on {s}/{ev.get('proto')}: {d.get('desc', '')} ({u or ''}) — {how}; planted at {d.get('planted', '?')}"
     if t == "honeytoken.attempt":
         return f"Bait account targeted on {s}/{ev.get('proto')}: {d.get('desc', '')} ({u or ''}) — no valid secret"

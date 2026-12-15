@@ -206,3 +206,107 @@ class TokenIndex:
 
     def valid_on(self, token, sensor, service):
         return f"{sensor.upper()}:{service}" in token.get("valid_on", [])
+
+
+# ----------------------------------------------------------------------------- operator settings (CE 1.0.2)
+# Written only by the installer as root (install.sh retention | noise), read by the console. rpot.json may be edited
+# by hand, so every reader bounds and type-checks each value: a bad one is replaced by its default and reported once
+# as a problem text. Stdlib only: the installer loads this file by path (it never imports the rpot package).
+RETENTION_EVENTS = (3, 90, 30)          # min, max, default days: the one retention knob of the Community Edition
+RETENTION_ALERTS_DAYS = 90              # alert records: fixed in CE
+RETENTION_INCIDENTS_DAYS = 365          # incidents (L3+) and hosts: fixed in CE
+# key, min, max, default
+NOISE_LIMITS = (("max_level", 1, 2, 2), ("sample_per_hour", 0, 1000, 20), ("sources_per_hour", 0, 20000, 2000))
+NOISE_DEFAULTS = {"enabled": True, **{k: d for k, _lo, _hi, d in NOISE_LIMITS}}
+PUBLIC_MIN_LEVEL = (3, 5, 4)            # alerts.public_min_level: public-source alert records from this level
+
+
+def _int_in(v, lo, hi):
+    """v when it is a real int (never a bool / float / string) within lo..hi, else None."""
+    return v if type(v) is int and lo <= v <= hi else None
+
+
+def _short(v):
+    return repr(v)[:40]
+
+
+def retention_policy(cfg):
+    """rpot.json console.retention -> ({"events", "alerts", "incidents"} days, problems). Only "events" is
+    configurable (3..90, default 30); legacy console.retention_days is read as events when retention.events is
+    absent. Unknown keys / bad values are ignored with a problem text."""
+    lo, hi, default = RETENTION_EVENTS
+    con = cfg.get("console") if isinstance(cfg, dict) else None
+    con = con if isinstance(con, dict) else {}
+    ret, bad, ev = con.get("retention"), [], None
+    if ret is not None and not isinstance(ret, dict):
+        bad.append("console.retention is not an object: ignored")
+        ret = None
+    if ret:
+        for k in ret:
+            if k not in ("events", "resume"):
+                bad.append(f"console.retention.{str(k)[:40]}: not a Community Edition setting, ignored "
+                           f"(alert records {RETENTION_ALERTS_DAYS} d and incidents {RETENTION_INCIDENTS_DAYS} d are fixed)")
+        if "events" in ret:
+            ev = _int_in(ret["events"], lo, hi)
+            if ev is None:
+                bad.append(f"console.retention.events {_short(ret['events'])}: a whole number of days in {lo}..{hi}; "
+                           f"default {default} in effect")
+    if ev is None and not (ret and "events" in ret) and "retention_days" in con:
+        v = con["retention_days"]
+        if type(v) is int and v > 0:
+            ev = min(hi, max(lo, v))
+            if ev != v:
+                bad.append(f"console.retention_days {v}: outside {lo}..{hi}, {ev} in effect")
+        else:
+            bad.append(f"console.retention_days {_short(v)}: not a whole number of days; default {default} in effect")
+    return {"events": ev if ev is not None else default, "alerts": RETENTION_ALERTS_DAYS,
+            "incidents": RETENTION_INCIDENTS_DAYS}, bad
+
+
+def retention_resume(cfg):
+    """console.retention.resume (unix seconds written by install.sh retention --resume) -> int, or 0."""
+    con = cfg.get("console") if isinstance(cfg, dict) else None
+    ret = con.get("retention") if isinstance(con, dict) else None
+    v = ret.get("resume") if isinstance(ret, dict) else None
+    return v if type(v) is int and 0 < v < 2 ** 40 else 0
+
+
+def noise_config(cfg):
+    """rpot.json "noise" -> (settings with every key, problems)."""
+    out, bad = dict(NOISE_DEFAULTS), []
+    raw = cfg.get("noise") if isinstance(cfg, dict) else None
+    if raw is None:
+        return out, bad
+    if not isinstance(raw, dict):
+        return out, ["noise is not an object: ignored (defaults in effect)"]
+    for k, v in raw.items():
+        if k == "enabled":
+            if type(v) is bool:
+                out[k] = v
+            else:
+                bad.append(f"noise.enabled {_short(v)}: true or false; default true in effect")
+            continue
+        lim = next((x for x in NOISE_LIMITS if x[0] == k), None)
+        if lim is None:
+            bad.append(f"noise.{str(k)[:40]}: unknown setting, ignored")
+            continue
+        _k, lo, hi, d = lim
+        got = _int_in(v, lo, hi)
+        if got is None:
+            bad.append(f"noise.{k} {_short(v)}: a whole number in {lo}..{hi}; default {d} in effect")
+        else:
+            out[k] = got
+    return out, bad
+
+
+def public_min_level(cfg):
+    """rpot.json alerts.public_min_level -> (level, problems)."""
+    lo, hi, d = PUBLIC_MIN_LEVEL
+    al = cfg.get("alerts") if isinstance(cfg, dict) else None
+    if not isinstance(al, dict) or "public_min_level" not in al:
+        return d, []
+    got = _int_in(al["public_min_level"], lo, hi)
+    if got is None:
+        return d, [f"alerts.public_min_level {_short(al['public_min_level'])}: a whole number in {lo}..{hi}; "
+                   f"default {d} in effect"]
+    return got, []

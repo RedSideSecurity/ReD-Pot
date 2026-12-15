@@ -300,6 +300,15 @@ def start_http(ctx, svc):
     netbios = ctx.cfg["company"].get("netbios", "CORP")
     wordpress = ctx.cfg["company"].get("cms") == "wordpress"   # no WordPress persona → WP paths are plain 404s
     sessions = {}  # cookie -> username (successful admin logins)
+    # Static files of the portal code the SSH shell shows under /var/www/portal (P-4): served like Apache would.
+    from rpot.sensor.services.linuxhost import Host
+    site_static = {}
+    try:
+        for rel, (text, mt, real) in Host(ctx, ctx.bait_dir).site_files().items():
+            if text is not None and not real and not rel.startswith(".") and not rel.endswith(("/", ".php")):
+                site_static[rel] = (text.encode(), mt)
+    except Exception:
+        site_static = {}
     lock = threading.Lock()
 
     default_port = 443 if tls else 80          # ap_default_port(); Ubuntu vhosts have no ServerName port
@@ -564,6 +573,8 @@ def start_http(ctx, svc):
                 return b""
 
         def forbidden(self, path):
+            if re.match(r"/(?:[^/]*/)*\.ht", path):          # apache2.conf: <FilesMatch "^\.ht"> Require all denied
+                return True
             return path in ("/.git/config", "/.git/HEAD", "/server-status", "/backup/") or \
                 (path == "/wp-config.php.bak" and wordpress)
 
@@ -589,6 +600,8 @@ def start_http(ctx, svc):
                 return "file"
             if self.forbidden(path):
                 return "deny"
+            if rel in site_static:
+                return "file"
             if re.search(r".\.ph(ar|p|tml)$", path):     # Ubuntu php8.1.conf FilesMatch
                 return "php404"
             return "none"
@@ -777,6 +790,12 @@ def start_http(ctx, svc):
             if self.forbidden(path):
                 self.ev("http.probe", detail="sensitive-path")
                 return self.apache_error(403)
+            if rel in site_static:
+                data, mt = site_static[rel]
+                self.ev("http.request")
+                return self.send(200, data, mimetypes.guess_type(rel)[0], php=False, headers={
+                    "Last-Modified": email.utils.formatdate(mt, usegmt=True),
+                    "ETag": f'"{len(data):x}-{int(mt * 1e6):x}"', "Accept-Ranges": "bytes"})
             self.not_found()
 
         def do_POST(self):

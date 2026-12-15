@@ -1,7 +1,9 @@
-"""RC-35 B8 (QA on vm1, client load): /api/graph?hours=24 → 500 "database or disk is full". SQLite sorted the 24 h
+"""RC-35 B8 (QA on the lab VM, client load): /api/graph?hours=24 → 500 "database or disk is full". SQLite sorted the 24 h
 GROUP BY src_ip, sensor through a temp file (~19 MB at 350k events) in the console's 16 MB /tmp tmpfs.
 Fix: the image points SQLITE_TMPDIR at the data volume (/var/lib/rpot/tmp, same path as the 1.0.0 hotfix). P-1: the
-graph stays one SQL GROUP BY (the hotfix's shape; Python aggregation was 3-4x slower), bounded by LIMIT."""
+graph stays one SQL GROUP BY (the hotfix's shape; Python aggregation was 3-4x slower), bounded by LIMIT.
+CE 1.0.2 (W3): that GROUP BY now reads the pair rollups; the fixture rows are written raw (as 1.0.1 did) and
+counted by the backfill walk, so these tests also check backfill == the 1.0.1 SQL over the raw rows."""
 import os
 import random
 import subprocess
@@ -14,6 +16,7 @@ sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from rpot.common.events import now_iso  # noqa: E402
+from rpot.console import store  # noqa: E402
 from rpot.console.engine import Engine  # noqa: E402
 from test_unit import mkcfg  # noqa: E402
 
@@ -28,13 +31,25 @@ class TestGraphWithoutSort(unittest.TestCase):
         self.e = Engine(mkcfg(self.tmp.name), os.path.join(self.tmp.name, "t.db"))
         random.seed(3)
         rows = [(now_iso(), random.choice(["FS01", "WEB01", None]), "x", "172.30.0.22",
-                 random.choice([None, "45.1.1.1", "45.1.1.2", "192.168.1.5", "10.9.9.9"]), 1, 80,
+                 random.choice([None, "45.1.1.1", "45.1.1.2", "192.168.70.5", "10.9.9.9"]), 1, 80,
                  random.choice(["smb", "http", None]), "t", None, random.randint(0, 5), "{}", None,
                  random.choice([0, 0, 0, 1])) for _ in range(3000)]
         self.e.db.execute("BEGIN")
         self.e.db.executemany("INSERT INTO events(ts,sensor,role,sensor_ip,src_ip,src_port,dst_port,proto,type,session,"
                               "level,data,incident_id,allowlisted) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         self.e.db.execute("COMMIT")
+        self.rebuild()
+
+    def rebuild(self):
+        """Raw rows (written as 1.0.1 did) → rollups: plan the backfill again and run the walk."""
+        with self.e.lock:
+            self.e.db.execute("DELETE FROM ce_meta WHERE k='ru_hi'")
+            for t in ("ru_hour", "ru_pair_h", "ru_pair_d", "bait_use"):
+                self.e.db.execute(f"DELETE FROM {t}")
+            self.e.ru_state.reset()
+            store.init(self.e.db)
+        while self.e.walk.step():
+            pass
 
     def tearDown(self):
         self.e.db.close()
@@ -55,14 +70,14 @@ class TestGraphWithoutSort(unittest.TestCase):
     def test_internal_scope_filtered_while_reading(self):
         """R4-L1: scope=internal never keeps state for external sources."""
         since = "2000-01-01T00:00:00.000Z"
-        rows, truncated = self.e._graph_edges(since, 0, "internal")
+        rows, truncated, _f = self.e._graph_edges(since, 0, "internal")
         self.assertFalse(truncated)
-        self.assertEqual({r["src_ip"] for r in rows}, {"192.168.1.5", "10.9.9.9"})
+        self.assertEqual({r["src_ip"] for r in rows}, {"192.168.70.5", "10.9.9.9"})
         self.assertFalse(self.e.graph(24, 0, "internal")["truncated"])
 
     def test_group_cap_sets_truncated(self):
         self.e.GRAPH_MAX_GROUPS = 3
-        rows, truncated = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "all")
+        rows, truncated, _f = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "all")
         self.assertTrue(truncated)
         self.assertEqual(len(rows), 3)
         self.assertTrue(self.e.graph(24, 0, "all")["truncated"])
@@ -70,13 +85,15 @@ class TestGraphWithoutSort(unittest.TestCase):
     def test_single_proto_stays_a_string(self):
         self.e.db.execute("INSERT INTO events(ts,sensor,src_ip,proto,type,level,data,allowlisted) "
                           "VALUES(?,?,?,?,?,?,?,0)", (now_iso(), "BKP01", "45.7.7.7", "ftp", "t", 3, "{}"))
-        rows, _ = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "all")
+        self.rebuild()
+        rows, _, _f = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "all")
         r = [x for x in rows if x["src_ip"] == "45.7.7.7"][0]
         self.assertEqual(r["protos"], "ftp")
 
     def test_graph_is_one_sql_group_by_not_python_aggregation(self):
-        """P-1 (QA vm1): aggregating every row in Python made the map 3-4x slower than the hotfix's SQL GROUP BY.
-        The graph must not stream the range into Python; its SQL is a bounded GROUP BY over the ts index."""
+        """P-1 (QA lab VM): aggregating every row in Python made the map 3-4x slower than the hotfix's SQL GROUP BY.
+        The graph must not stream the range into Python; its SQL is a bounded GROUP BY over the pair rollup (W3:
+        never the events table), highest level first."""
         def no_stream(*a, **k):
             raise AssertionError("graph streamed the whole range into Python")
         self.e.db.iter_read = no_stream
@@ -87,10 +104,12 @@ class TestGraphWithoutSort(unittest.TestCase):
         self.assertTrue(g["edges"])
         q = [x for x in seen if "GROUP BY src_ip, sensor" in x]
         self.assertEqual(len(q), 1, seen)
-        self.assertIn("ORDER BY last DESC LIMIT 20001", q[0])
+        self.assertIn("ORDER BY lvl DESC, last DESC LIMIT 20001", q[0])
+        self.assertFalse([x for x in seen if "FROM events" in x and "LIMIT 1" not in x], seen)
         sql = q[0]
         plan = " | ".join(r[3] for r in self.e.db.execute("EXPLAIN QUERY PLAN " + sql))
-        self.assertIn("ev_ts", plan)
+        self.assertIn("ru_pair_h", plan)                         # 24 h: the hourly pairs, by primary key
+        self.assertIn("PRIMARY KEY", plan)
 
     def test_internal_scope_prefilter_in_sql(self):
         globs = self.e._internal_globs()
@@ -98,15 +117,15 @@ class TestGraphWithoutSort(unittest.TestCase):
             self.assertIn(p, globs)
         seen = []
         self.e.db.set_trace_callback(seen.append)
-        rows, _ = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "internal")
+        rows, _, _f = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "internal")
         self.e.db.set_trace_callback(None)
         self.assertTrue(any("src_ip GLOB '192.168.*'" in x for x in seen), seen)
-        self.assertEqual({r["src_ip"] for r in rows}, {"192.168.1.5", "10.9.9.9"})
+        self.assertEqual({r["src_ip"] for r in rows}, {"192.168.70.5", "10.9.9.9"})
         import ipaddress
         self.e.internal = self.e.internal + [ipaddress.ip_network("2001:db8::/32")]
         self.assertIsNone(self.e._internal_globs())                   # IPv6 internal_nets: no SQL pre-filter ...
-        rows, _ = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "internal")
-        self.assertEqual({r["src_ip"] for r in rows}, {"192.168.1.5", "10.9.9.9"})   # ... same result
+        rows, _, _f = self.e._graph_edges("2000-01-01T00:00:00.000Z", 0, "internal")
+        self.assertEqual({r["src_ip"] for r in rows}, {"192.168.70.5", "10.9.9.9"})   # ... same result
 
     def test_streamed_as_tuples(self):
         it = self.e.db.iter_read("SELECT id, level FROM events WHERE id<=3 ORDER BY id")

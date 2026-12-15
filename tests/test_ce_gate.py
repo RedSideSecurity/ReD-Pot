@@ -67,6 +67,10 @@ EXEMPT = [
      "make_persona: applies the seed-picked format"),
     ("user-format", "rpot/baits.py", r'"user_format": user_format,',
      "make_persona: persona dict key user_format (read-only result, not a flag)"),
+    ("spool", "rpot/sensor/services/linuxhost.py", r"/var/spool/|\"spool\"",
+     "fake Linux filesystem of the SSH decoy: stock /var/spool paths (passwd homes, cron), not the EE event spool"),
+    ("spool", "rpot/sensor/services/fakeshell.py", r"/var/spool/",
+     "fake Linux filesystem of the SSH decoy: /var/spool/cron/crontabs in `find` output, not the EE event spool"),
 ]
 
 # Real leftovers found on ce-main @b35b62b, reported on RC-13. Remove an entry once the fix is merged.

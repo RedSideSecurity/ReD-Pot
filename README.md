@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-f12c35"></a>
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1%20Community-333">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.2%20Community-333">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian-333">
   <img alt="Docker" src="https://img.shields.io/badge/runs%20in-Docker-333">
   <img alt="No Elastic" src="https://img.shields.io/badge/Elastic-not%20needed-333">
@@ -32,8 +32,10 @@
 - [What you get](#what-you-get)
 - [ATT&CK coverage](#attck-coverage)
 - [Community Edition limits](#community-edition-limits)
+- [Community and Enterprise](#community-and-enterprise)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
+- [Upgrading an existing install (1.0.0 / 1.0.1 → 1.0.2)](#upgrading-an-existing-install-100--101--102)
 - [Choosing a setup: where the manager and each decoy live](#choosing-a-setup-where-the-manager-and-each-decoy-live)
 - [A tour of the dashboard](#a-tour-of-the-dashboard)
 - [When an alert comes in: what to do](#when-an-alert-comes-in-what-to-do)
@@ -125,6 +127,18 @@ question "who is scanning the internet?". ReD-Pot answers a different question: 
   ports, and with no-new-privileges. Nothing an attacker sends is ever executed.
   On a decoy's interface only the decoy's own ports answer.
 - **Fully offline** after installation: GeoIP is local, there are no cloud services, no telemetry and no outbound alerts.
+- **Ready for busy and internet-facing servers:**
+  - events, incidents and hosts load page by page with *Load more*, and counters and maps read hourly summaries, so
+    the console stays fast on large databases;
+  - an **internet noise gate**: low-level background scans from public addresses are counted and sampled instead of
+    opening an incident each (port scans, brute force and anything at L3 or above still do);
+  - **retention and clean-up** for events, alert records, incidents and hosts, in small background steps;
+  - **decoy flood limits**, so a flood cannot make a decoy log thousands of events a second;
+  - **low-disk protection** that stops storing low-level events well before the disk is full.
+
+  For an internet-facing server, read [docs/PUBLIC-VPS.md](docs/PUBLIC-VPS.md).
+- **In-place updates** with a space check, database backup and automatic rollback. The console header shows the
+  version and edition to logged-in admins.
 
 ## ATT&CK coverage
 
@@ -146,7 +160,7 @@ severity levels, not technique IDs.
 
 ## Community Edition limits
 
-This repository is **ReD-Pot Community Edition 1.0.1** (MIT). It has these limits:
+This repository is **ReD-Pot Community Edition 1.0.2** (MIT). It has these limits:
 
 | Limit | What it means |
 |---|---|
@@ -156,7 +170,8 @@ This repository is **ReD-Pot Community Edition 1.0.1** (MIT). It has these limit
 | **Fixed bait set** | the set and structure of bait files is fixed and cannot be edited, uploaded or replaced. Passwords, dates and numbers in them are random per installation. |
 | **No outbound alerting** | no Telegram, webhook or e-mail. Alerts go to `alerts.json` on the manager (and the dashboard); use a log shipper for your SIEM, or the JSON export. |
 | **No offline replay** | when a remote sensor cannot reach the manager, events from the outage stay in a local log on the sensor and are never sent later. The manager opens a "possible tampering" incident for the silence and shows how many events were not delivered. |
-| **Upgrades** | 1.0.0 → 1.0.1 in place with `sudo ./install.sh update` (persona, baits, token, sensors and history kept). From versions before 1.0.0: uninstall, then install. |
+| **Upgrades** | 1.0.0 or 1.0.1 → 1.0.2 in place with `sudo ./install.sh update` on each server (persona, baits, token, sensors and history kept; free-space check first). See [Upgrading an existing install](#upgrading-an-existing-install-100--101--102). From versions before 1.0.0: uninstall, then install. |
+| **Retention** | events 30 days by default (3–90 with `sudo ./install.sh retention --events-days N`); alert records 90 days and incidents / hosts 365 days, fixed. |
 | **Bait documents report through the web UI port** | the bait Word documents call home to the manager's web UI port. Bait documents only report from addresses allowed to reach the console: if you restrict the web UI allow-list (the default when a decoy shares the management address), a bait document opened on any other host is not reported. Bait files, credentials and keys used against the decoys are not affected. A separate beacon endpoint is planned for ReD-Pot Enterprise. |
 | **SMB 2.0.2 and 2.1 only** | the Windows decoys negotiate SMB 2.0.2 and 2.1. SMB 3.x, which current Windows Server versions also offer, is not available yet. A client that lists the supported dialects (for example `nmap --script smb-protocols`) sees the difference. SMB 3.x is planned for ReD-Pot Enterprise. |
 | **Host TCP/IP stack** | decoys use the network stack of the Linux host they run on. Active OS fingerprinting (`nmap -O`) therefore reports Linux, also for a Windows persona. A Windows-like stack profile is planned for ReD-Pot Enterprise. |
@@ -164,6 +179,31 @@ This repository is **ReD-Pot Community Edition 1.0.1** (MIT). It has these limit
 The limits are enforced locally. There is no licence server and nothing phones home.
 For larger deployments, editable personas and baits, or outbound alerting, RedSide Security offers ReD-Pot Enterprise:
 [redsidesecurity.com](https://redsidesecurity.com).
+
+## Community and Enterprise
+
+Everything in [What you get](#what-you-get) is in the Community Edition: all five decoy roles, the baits and
+honeytokens, scoring, both maps, remote sensors, `alerts.json` and the export. ReD-Pot Enterprise adds the following.
+In the console, the same features carry a small gray **Available in Enterprise** label. It is a plain link to
+[redpot.redside.io](https://redpot.redside.io/): nothing is loaded until you click it, and wall screens do not show it.
+
+| | Community Edition 1.0.2 | ReD-Pot Enterprise |
+|---|---|---|
+| Decoys | up to 3, one per network interface on its own IP | more decoys; several per interface (extra IPs, macvlan, vendor MAC addresses) |
+| Persona | domain and industry; company, NetBIOS name and users derived | your own host names, banners and shares; user name formats |
+| Baits | fixed set, values random per install | custom baits (Decoy Studio) |
+| Alerting | `alerts.json` for your SIEM, JSON export | alert rules and notifications (Telegram, webhook), rate cap, delivery log |
+| Event search | filters by time, level, source and decoy | full-text search over all events |
+| Event volume | one SQLite events table, sized for one site or a small public VPS | high-volume event store |
+| Retention | events 3–90 days (one setting); alert records 90 days and incidents / hosts 365 days, fixed; read-only card | per-type retention and TLS certificates edited in the console |
+| Full disk | low-disk protection in steps: low-level events counted, then only high-level events stored, then intake paused | disk guard that keeps evidence |
+| Remote sensor outage | events stay in the sensor's local log, not sent later | offline event buffering on remote sensors |
+| Export | incidents and alert records by UTC day, up to 200 MB | hour parts with a level filter, up to 1 GiB |
+| World map | countries and networks | country filter |
+| Response | — | block an attacker IP from the console |
+| Upgrades | `install.sh update` per server | central, signed upgrades |
+
+More on ReD-Pot Enterprise: [redpot.redside.io](https://redpot.redside.io/).
 
 ## Requirements
 
@@ -176,14 +216,17 @@ For larger deployments, editable personas and baits, or outbound alerting, RedSi
 | Software | `python3` (3.8+), `sudo`, internet access for the first install | the same; Docker is installed automatically if missing |
 
 Measured on Community Edition 1.0.0: about 140 MB RAM for the manager with two decoys (console about 40 MB, each Windows
-decoy about 50 MB), about 65 MB for a remote sensor (decoy plus relay), near-zero CPU when idle. The image is about 280 MB on disk.
-Full details and network planning: **[docs/INSTALL.md](docs/INSTALL.md#1-what-you-need)**.
+decoy about 50 MB), about 65 MB for a remote sensor (decoy plus relay), near-zero CPU when idle. The console is limited
+to 384 MB of RAM whatever the database size. The image is about 290 MB on disk.
+Full details and network planning: **[docs/INSTALL.md](docs/INSTALL.md#1-what-you-need)**. Disk sizing for busy or
+internet-facing managers: **[docs/ADMIN.md](docs/ADMIN.md#sizing)**.
 
 ## Quick start
 
-> **Upgrading from 1.0.0?** `git pull`, then `sudo ./install.sh update` on the manager and on every remote sensor:
-> persona, baits, admin token, enrolled sensors and the database are kept (backup first, automatic rollback). From
-> v0.3.x / v0.4.x: `sudo ./install.sh uninstall` with the old version, then install 1.0.1.
+> **Already running 1.0.0 or 1.0.1?** Do not reinstall. Follow
+> [Upgrading an existing install](#upgrading-an-existing-install-100--101--102): one `sudo ./install.sh update` per
+> server keeps your persona, baits, admin token, sensors and data. Note that 1.0.2 keeps events 30 days by default
+> (1.0.1: 90 days); the update asks which retention you want.
 
 ```bash
 git clone https://github.com/RedSideSecurity/ReD-Pot.git
@@ -195,6 +238,17 @@ Choose **[1] Manager + decoys** and answer five short steps: management interfac
 decoy servers, the interface and host name of each decoy, and access. Wrong answers get a clear message and the question
 again. Type `back` to change a previous step. Nothing changes on your server until you confirm the review screen.
 
+The installer downloads the prebuilt image `ghcr.io/redsidesecurity/red-pot` **by the digest** published with the
+GitHub Release, so Docker refuses any other content under the same tag. If the release cannot be reached (no internet,
+GitHub unreachable) or your checkout differs from the release, it builds the image locally from your checkout instead
+(a few minutes; `--build` forces this). To check where the image came from yourself (optional, needs the GitHub CLI):
+
+```bash
+gh attestation verify oci://ghcr.io/redsidesecurity/red-pot:1.0.2 --repo RedSideSecurity/ReD-Pot
+```
+
+A server without any internet access can load the image from a file prepared on another machine: see the manager
+install in [docs/INSTALL.md](docs/INSTALL.md#3-install-the-manager) ("Servers without internet access").
 
 At the end you get the **web address**, the **admin token** and the ports. They are also saved to
 `/opt/redpot/manager/INSTALL-INFO.txt`. Open the address, paste the token, and you are done. ReD-Pot runs as the `redpot`
@@ -225,12 +279,62 @@ host SSH allow-list later: `sudo ./install.sh set-access` (unattended: `--yes --
 366) as JSON in `./redpot-export-2026-11-01_2026-11-13.json` (mode 0600; `-o FILE` for another name). An existing file is
 kept unless you add `--force`. Too large? Narrow the date range.
 
+**Retention, internet noise and flood limits.** Each command shows the current values when run without options:
+`sudo ./install.sh retention` (`--events-days N`, 3–90), `sudo ./install.sh noise` (internet noise gate and alert
+level for public sources) and `sudo ./install.sh decoy-limits`. Details in [docs/ADMIN.md](docs/ADMIN.md); for an
+internet-facing server read [docs/PUBLIC-VPS.md](docs/PUBLIC-VPS.md) first.
+
+**Which version is installed?** `sudo ./install.sh version` prints the installer version and the version of each
+install it finds. Logged-in admins also see the version and edition in the console header.
+
 **Remove everything** (SSH goes back to port 22 if it was moved, services the installer stopped are turned back on):
 `sudo ./install.sh uninstall`
 
 **Just want to try it?** The [lab guide](docs/INSTALL.md#12-lab-without-real-servers) runs a 3-decoy lab on one machine
 with simulated attackers, including a full breadcrumb chain, Active Directory recon with Kerberoasting, and internet
 attackers with real public source IPs from 12 countries.
+
+## Upgrading an existing install (1.0.0 / 1.0.1 → 1.0.2)
+
+The update runs in place. You do not need to uninstall, and persona, baits, admin token, enrolled sensors and the
+database are kept.
+
+1. **If in doubt, export first.** 1.0.2 keeps events 30 days by default (1.0.1: 90 days), so the first clean-up after
+   the update can delete older events. To keep a copy, on the manager:
+   `sudo ./install.sh export --from YYYY-MM-DD --to YYYY-MM-DD` (incidents and alert records, at most 366 days per file).
+2. **Update the manager first.** In your existing checkout:
+
+   ```bash
+   cd ReD-Pot
+   git pull                    # or: git fetch --tags && git checkout v1.0.2
+   sudo ./install.sh update
+   ```
+
+   Before it asks "Update now?", the installer shows the database size, the free disk space and the estimated time,
+   then how many events are stored and how many the first clean-up would delete. It asks which event retention to
+   use: 30 days (the 1.0.2 default) or the value your install has now (at most 90 days).
+3. **Then update each remote sensor:** the same `git pull` and `sudo ./install.sh update` on the sensor host.
+4. **Check the result:** `sudo ./install.sh version` on each server, or the version in the console header.
+
+Unattended updates pass the retention explicitly, for example `sudo ./install.sh update --yes --events-days 90` to keep
+90 days. Without `--events-days`, an install that set `console.retention_days` keeps that value and every other install
+switches to 30 days. You can change it later at any time with `sudo ./install.sh retention --events-days N`.
+
+**Good to know**
+
+- **Backup and space check.** The installer copies the database before it changes anything and refuses, with the
+  numbers, when the copy would not fit. `--backup-dir PATH` puts the copy on another disk. `--no-db-backup` skips the
+  database copy as a last resort only (typed confirmation; a damaged database could then not be restored).
+- **Short downtime.** The console keeps running and storing events during the backup. It stops only for the restart,
+  about 1 to 2 minutes.
+- **Background rebuild on big databases.** 1.0.2 does not rewrite your events. It adds tables and indexes, then
+  rebuilds the map and counter history in the background while the console already works. The installer prints an
+  estimate, and the console shows a banner with the time left (lab: about 27 minutes for 10 million events).
+- **Automatic rollback.** If the new version fails its health check, or the update fails or the SSH session drops,
+  the previous image, configuration, service and firewall rules come back by themselves.
+- **Older versions** (v0.3.x / v0.4.x): `sudo ./install.sh uninstall` with the old version, then install 1.0.2.
+
+Details: [Upgrading](docs/INSTALL.md#upgrading) and [Rollback](docs/INSTALL.md#rollback) in docs/INSTALL.md.
 
 ## Choosing a setup: where the manager and each decoy live
 
@@ -287,13 +391,14 @@ or type the number of a section on the review screen (`1`–`5`) to change just 
 ## A tour of the dashboard
 
 The screenshots come from a ReD-Pot lab of the fictional *RedSide Security* office (`corp.redsidesecurity.com`)
-under simulated attack. They were taken with an earlier version that ran five decoys; Community Edition runs up to three
-and adds the export button and the decoy-slot counter, the rest looks the same.
+under simulated attack. They were taken with an earlier version that ran five decoys. Community Edition runs up to three
+and adds the export button, the decoy-slot counter, *Load more* on long lists and, on *Deception*, a read-only
+*Data retention and storage* card plus the internet-noise and flood-limit counters. The rest looks the same.
 
 **Overview: the internal network map.** Your subnets are on the left, the trap zone on the right. Every line is a source
 touching a decoy, coloured by severity: yellow interaction, orange intent, red compromise, purple honeytoken.
 `ACC-PC-07 (anna.k)` went from the file server to the other decoys and opened a bait document. Live incidents are on the right.
-The header shows the edition.
+The header shows the edition, and to logged-in admins also the version.
 
 **Incident detail.** Each incident shows the source, sensors, time window and the full timeline, from the first DNS lookup to the
 Kerberoasting attempt. You can acknowledge it, close it or mark it as a false positive.
@@ -347,7 +452,10 @@ in the dashboard and written to `alerts.json` for your SIEM.
 
 | Document | What is inside |
 |---|---|
-| **[docs/INSTALL.md](docs/INSTALL.md)** | requirements (minimum / recommended), network planning, every installer step, sensors, alerts.json and export, wall screens, unattended install, uninstall, troubleshooting, lab |
+| **[docs/INSTALL.md](docs/INSTALL.md)** | requirements (minimum / recommended), network planning, every installer step, sensors, alerts.json and export, wall screens, unattended install, upgrading, uninstall, troubleshooting, lab |
+| **[docs/ADMIN.md](docs/ADMIN.md)** | retention, internet noise gate, public alert level, decoy flood limits, low-disk protection, database size and sizing |
+| **[docs/PUBLIC-VPS.md](docs/PUBLIC-VPS.md)** | running the Community Edition on an internet-facing VPS |
+| **[docs/API.md](docs/API.md)** | the console API: paged lists, cursors, errors |
 | **[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)** | severity ladder, roles and baits, breadcrumb chain, protocol behaviour, manager↔sensor protocol, security model, repository layout |
 | **[docs/TEST-COMMANDS.md](docs/TEST-COMMANDS.md)** | Ubuntu command lines to test every decoy role by hand |
 | **[docs/COMPONENTS.md](docs/COMPONENTS.md)** | the technology stack and third-party licences |
@@ -365,7 +473,6 @@ python3 -m pytest -m "not slow"     # scoring, baits, TLS pinning, enrollment, d
 - Kerberos (GSSAPI) LDAP binds and a PAC in issued tickets on the domain controller
 - AS-REP roasting on the DC; more roles (MSSQL, printer, NAS, OT/SCADA)
 - OpenCTI / STIX 2.1 export of high-severity incidents
-- your own TLS certificate for the manager
 
 Ideas and pull requests are welcome. Open an issue first for bigger changes.
 

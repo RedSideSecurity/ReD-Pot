@@ -9,7 +9,7 @@
 #   FS_NAME=RS-FS-01 WEB_NAME=RS-WEB-01 DC_NAME=RS-DC-01 ...  → decoy host names if not FS01 / WEB01 / DC01
 #   DC_NAME=- ...                                             → the lab has no DC decoy
 #   DRY_RUN=1 tests/internet_sim.sh ...      → print the docker commands instead of running them
-# Run it only on the lab host (vm1 or a laptop VM), never on the shared control box.
+# Run it only on the lab host (a disposable lab VM), never on a shared machine.
 set -u -o pipefail
 P=${1:-rpotlab}; IMG=${2:-rpot:1.0.0}; DEP=${3:-}
 HERE=$(cd "$(dirname "$0")" && pwd)

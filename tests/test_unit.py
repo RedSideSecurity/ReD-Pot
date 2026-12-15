@@ -437,7 +437,7 @@ class TestInternalNets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = mkcfg(tmp, internal_nets=["203.0.113.0/24"])
             e = Engine(cfg, os.path.join(tmp, "x.db"))
-            for ip in ("172.30.50.50", "10.1.2.3", "192.168.1.5", "100.64.1.1", "203.0.113.7"):
+            for ip in ("172.30.50.50", "10.1.2.3", "192.168.70.5", "100.64.1.1", "203.0.113.7"):
                 self.assertTrue(e.is_internal(ip), ip)
             self.assertFalse(e.is_internal("45.155.205.6"))
 
@@ -724,7 +724,7 @@ class TestApp(unittest.TestCase):
         c = self.app.test_client()
         c.post("/login", data={"token": "at"})
         self.s.post("/api/ingest", json={"events": [ev("auth.failed", src="172.30.0.99")]}, headers=FS)
-        iid = [i for i in json.loads(c.get("/api/incidents").data) if i["src_ip"] == "172.30.0.99"][0]["id"]
+        iid = [i for i in json.loads(c.get("/api/incidents").data)["rows"] if i["src_ip"] == "172.30.0.99"][0]["id"]
         self.assertEqual(c.post(f"/api/incident/{iid}/status", json={"status": "closed"}).status_code, 403)
         self.assertEqual(c.post(f"/api/incident/{iid}/status", json={"status": "closed"},
                                 headers={"X-Requested-With": "rpot"}).status_code, 200)
@@ -739,7 +739,7 @@ class TestApp(unittest.TestCase):
         self.assertTrue(any(x["src_ip"] == "10.9.9.9" and x["level"] == 5 for x in recs))   # recorded locally only
         c = self.app.test_client()
         c.post("/login", data={"token": "at"})
-        hosts = json.loads(c.get("/api/hosts").data)
+        hosts = json.loads(c.get("/api/hosts").data)["rows"]       # CE 1.0.2: API v2 page
         self.assertTrue(any(h["ip"] == "10.9.9.9" and h["max_level"] == 5 for h in hosts))
 
 
@@ -793,7 +793,7 @@ class TestConsoleRound04(unittest.TestCase):
         self.e._sensor_alert(s, "sensor.online", "Sensor FS01 is reporting again")
         d = self.e.incident(inc[0]["id"])
         self.assertIn("reporting again", d["note"])
-        self.assertEqual([x["type"] for x in d["events"]], ["sensor.offline", "sensor.online"])
+        self.assertEqual([x["type"] for x in d["events"]], ["sensor.online", "sensor.offline"])   # 1.0.2: newest first
         self.assertEqual(d["status"], "open")                               # the analyst closes it, not the decoy
         self.e._sensor_alert(s, "sensor.offline", "again")                   # flapping → same incident
         self.assertEqual(len([i for i in self.e.incidents(min_level=1) if i["kind"] == "sensor"]), 1)

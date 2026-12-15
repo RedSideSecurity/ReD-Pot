@@ -5,6 +5,7 @@ import inspect
 import io
 import json
 import os
+import time
 import re
 import socket
 import sys
@@ -153,7 +154,8 @@ class TestAlertRecords(unittest.TestCase):
         e.db.execute("INSERT INTO alert_records(ts, incident_id, level, record) VALUES(?,?,?,?)",
                      (ago(days=100), 1, 3, "{}"))
         self.assertEqual(len(self.rows(e)), 2)
-        e.purge(90)
+        from rpot.console import retention                                   # CE 1.0.2: batched purge
+        retention.purge_step(e, time.time())
         rows = self.rows(e)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][3]["src_ip"], "172.30.0.50")

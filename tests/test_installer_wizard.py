@@ -13,6 +13,8 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLER = os.path.join(REPO, "installer", "redpot_install.py")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+sys.path.insert(0, REPO)
+from rpot import VERSION  # noqa: E402  (the release this tree is: update targets, "updated to …" messages)
 
 THREE = [{"name": "eth0", "ip": "10.0.0.5", "prefix": 24, "state": "UP", "gw": "10.0.0.1"},
          {"name": "eth1", "ip": "192.168.50.10", "prefix": 24, "state": "UP", "gw": "192.168.50.1"},
@@ -632,7 +634,7 @@ class TestBusyPorts(unittest.TestCase):
 
 
 class TestResetToken(unittest.TestCase):
-    @unittest.skipUnless(os.geteuid() == 0, "reset-token runs without --dry-run and the installer exits 'run as root' for non-root (e.g. labrun uid 10001)")
+    @unittest.skipUnless(os.geteuid() == 0, "reset-token runs without --dry-run and the installer exits 'run as root' for non-root (e.g. a test container running as uid 10001)")
     def test_reset_admin_and_wall_token(self):
         with tempfile.TemporaryDirectory() as d:
             json.dump({"console": {"admin_token": "OLDTOKEN1234567890", "wall_token": "OLDWALL"}}, open(os.path.join(d, "rpot.json"), "w"))
@@ -1698,7 +1700,8 @@ class TestUninstallDryRun(unittest.TestCase):
                 "pinned route to the manager: ip route del 10.0.0.99/32 dev eth3",
                 f"Docker compose project redpot-sensor ({sen}/docker-compose.yml)", f"directory {sen}",
                 "host SSH back to port 22 (from 50022)", "50-cloud.conf" + r.SSH_DROPIN_BAK,
-                "host SSH listens on every address again", f"login banner {etc}/motd", f"Docker image {r.IMAGE}"):
+                "host SSH listens on every address again", f"login banner {etc}/motd",
+                f"Docker images (those present; in use = reported, not forced): {r.IMAGE}, {r.REGISTRY_IMAGE}"):
             self.assertIn(want, out)
         sensor_part = out.split(f"remote sensor in {sen}:")[1]
         self.assertIn("iptables chains REDPOT-IN, REDPOT-DOCKER, REDPOT-OUT, mangle REDPOT-TTL", sensor_part)
@@ -1974,14 +1977,14 @@ class TestSetAccess(unittest.TestCase):
     without reinstalling. Dry-run against a fake install: nothing is written (run_add checks the directory)."""
 
     def test_unattended_changes_only_the_named_list(self):
-        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.1.0/24", mode="set-access")
+        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.70.0/24", mode="set-access")
         self.assertEqual(rc, 0, out[-2000:])
         self.assertIn("Now: web UI from 0.0.0.0/0 · sensor API from 0.0.0.0/0 · SSH from 0.0.0.0/0", out)
-        self.assertIn("Sensor API  0.0.0.0/0  →  192.168.1.0/24", out)
+        self.assertIn("Sensor API  0.0.0.0/0  →  192.168.70.0/24", out)
         self.assertNotIn("Web UI      0.0.0.0/0  →", out)
-        self.assertIn("--ctorigdst 10.0.0.5 --ctorigdstport 50001 -s 192.168.1.0/24 -j RETURN", out)
+        self.assertIn("--ctorigdst 10.0.0.5 --ctorigdstport 50001 -s 192.168.70.0/24 -j RETURN", out)
         self.assertIn("would install /etc/systemd/system/redpot.service", out)
-        self.assertIn("web UI from 0.0.0.0/0 · sensor API from 192.168.1.0/24 · SSH from 0.0.0.0/0", out)
+        self.assertIn("web UI from 0.0.0.0/0 · sensor API from 192.168.70.0/24 · SSH from 0.0.0.0/0", out)
         self.assertNotIn("ctl init", out)                          # persona + baits are NOT regenerated
         self.assertNotIn("add-sensor", out)
 
@@ -2008,16 +2011,16 @@ class TestSetAccess(unittest.TestCase):
     def test_interactive_defaults_and_warnings(self):
         state = {"mgmt": "eth0", "mgmt_ip": "10.0.0.5", "ports": {"ui": 50000, "sensor": 50001, "ssh": 50022},
                  "move_ssh": True, "pin_ssh": False, "public_ip": None,
-                 "allow": {"ui": ["10.99.0.7/32"], "sensor": ["192.168.1.125/32"], "ssh": ["10.99.0.7/32"]}}
+                 "allow": {"ui": ["10.99.0.7/32"], "sensor": ["192.168.70.125/32"], "ssh": ["10.99.0.7/32"]}}
         # web UI: keep (Enter) · sensor API: the sensor's new subnet · SSH: keep · apply: Enter (yes)
-        rc, out = run_add(["", "192.168.1.0/24", "", ""], TWO, mode="set-access", state=state)
+        rc, out = run_add(["", "192.168.70.0/24", "", ""], TWO, mode="set-access", state=state)
         self.assertEqual(rc, 0, out[-2000:])
         self.assertIn("Web UI may be opened from [10.99.0.7/32]", out)
-        self.assertIn("Sensor API (remote sensors) may be reached from [192.168.1.125/32]", out)
-        self.assertIn("Sensor API  192.168.1.125/32  →  192.168.1.0/24", out)
+        self.assertIn("Sensor API (remote sensors) may be reached from [192.168.70.125/32]", out)
+        self.assertIn("Sensor API  192.168.70.125/32  →  192.168.70.0/24", out)
         self.assertIn("! Bait documents only report from addresses allowed to reach the console", out)   # B1
         self.assertIn("Apply the new allow-lists now? (y/n) [y]", out)
-        rc, out = run_add(["", "192.168.1.0/24", "", "n"], TWO, mode="set-access", state=state)
+        rc, out = run_add(["", "192.168.70.0/24", "", "n"], TWO, mode="set-access", state=state)
         self.assertNotEqual(rc, 0)
         self.assertIn("cancelled — nothing changed", out)
         self.assertNotIn("would write", out)
@@ -2038,32 +2041,32 @@ class TestAllowListParserL3(unittest.TestCase):
 
     def test_host_bits_are_refused_with_the_network_form(self):
         r = _mod()
-        for v, net, host in (("1.2.3.4/0", "0.0.0.0/0", "1.2.3.4"), ("192.168.1.10/2", "192.0.0.0/2", "192.168.1.10"),
+        for v, net, host in (("1.2.3.4/0", "0.0.0.0/0", "1.2.3.4"), ("192.168.70.10/2", "192.0.0.0/2", "192.168.70.10"),
                              ("10.1.2.3/8", "10.0.0.0/8", "10.1.2.3")):
             e = r._check_allow(v)
             self.assertIn(f"'{v}' has host bits set. Type the network ({net}) or the single address ({host}) instead", e)
             with self.assertRaises(ValueError):
                 r._parse_allow(v)
-        self.assertIsNone(r._check_allow("10.0.0.0/8, 192.168.1.5"))
-        self.assertEqual(r._parse_allow("10.0.0.0/8, 192.168.1.5"), ["10.0.0.0/8", "192.168.1.5/32"])
+        self.assertIsNone(r._check_allow("10.0.0.0/8, 192.168.70.5"))
+        self.assertEqual(r._parse_allow("10.0.0.0/8, 192.168.70.5"), ["10.0.0.0/8", "192.168.70.5/32"])
         self.assertEqual(r._parse_allow("any"), ["0.0.0.0/0"])
         self.assertIn("'x/24' is not a network or address", r._check_allow("x/24"))
 
     def test_unattended_host_bits_stop_set_access(self):
-        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.1.10/2", mode="set-access")
+        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.70.10/2", mode="set-access")
         self.assertNotEqual(rc, 0)
-        self.assertIn("'192.168.1.10/2' has host bits set", out)
+        self.assertIn("'192.168.70.10/2' has host bits set", out)
         self.assertNotIn("would write", out)
 
     def test_interactive_shows_the_normalised_list(self):
         state = {"mgmt": "eth0", "mgmt_ip": "10.0.0.5", "ports": {"ui": 50000, "sensor": 50001, "ssh": 50022},
                  "move_ssh": True, "pin_ssh": False, "public_ip": None,
-                 "allow": {"ui": ["10.99.0.7/32"], "sensor": ["192.168.1.125/32"], "ssh": ["10.99.0.7/32"]}}
-        rc, out = run_add(["", "192.168.1.10/24", "192.168.1.126 192.168.1.125", "", ""], TWO, mode="set-access",
+                 "allow": {"ui": ["10.99.0.7/32"], "sensor": ["192.168.70.125/32"], "ssh": ["10.99.0.7/32"]}}
+        rc, out = run_add(["", "192.168.70.10/24", "192.168.70.126 192.168.70.125", "", ""], TWO, mode="set-access",
                           state=state)
         self.assertEqual(rc, 0, out[-2000:])
-        self.assertIn("'192.168.1.10/24' has host bits set", out)                 # asked again
-        self.assertIn("  → 192.168.1.125/32, 192.168.1.126/32", out)
+        self.assertIn("'192.168.70.10/24' has host bits set", out)                 # asked again
+        self.assertIn("  → 192.168.70.125/32, 192.168.70.126/32", out)
 
 
 class TestStateHardening(unittest.TestCase):
@@ -2111,7 +2114,7 @@ class TestSetAccessExposureM1(unittest.TestCase):
     """Security review M1: set-access applies the install review's H2/B9 checks. FS01 shares eth0 (10.0.0.5/24)."""
     RESTRICTED = {"mgmt": "eth0", "mgmt_ip": "10.0.0.5", "ports": {"ui": 50000, "sensor": 50001, "ssh": 50022},
                   "move_ssh": True, "pin_ssh": False, "public_ip": None,
-                  "allow": {"ui": ["10.99.0.7/32"], "sensor": ["192.168.1.125/32"], "ssh": ["10.99.0.7/32"]}}
+                  "allow": {"ui": ["10.99.0.7/32"], "sensor": ["192.168.70.125/32"], "ssh": ["10.99.0.7/32"]}}
 
     def test_yes_refuses_anyone_on_a_shared_address(self):
         rc, out = run_add([], TWO, "--yes", "--allow-ui", "0.0.0.0/0", mode="set-access", state=self.RESTRICTED)
@@ -2147,7 +2150,7 @@ class TestSetAccessExposureM1(unittest.TestCase):
         self.assertIn("would write", out)
 
     def test_safe_change_needs_no_override(self):
-        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.1.0/24", mode="set-access", state=self.RESTRICTED)
+        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.70.0/24", mode="set-access", state=self.RESTRICTED)
         self.assertEqual(rc, 0, out[-2000:])
         self.assertNotIn("next to the decoy", out)
 
@@ -2160,7 +2163,7 @@ class TestSetAccessExposureM1(unittest.TestCase):
 
     def test_unchanged_open_list_only_warns(self):
         st = dict(self.RESTRICTED, allow=dict(self.RESTRICTED["allow"], ui=["0.0.0.0/0"]))
-        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.1.0/24", mode="set-access", state=st)
+        rc, out = run_add([], TWO, "--yes", "--allow-sensor", "192.168.70.0/24", mode="set-access", state=st)
         self.assertEqual(rc, 0, out[-2000:])
         self.assertIn("the web UI is reachable from anywhere on 10.0.0.5, the address FS01 shares — a full port scan "
                       "shows it. (unchanged by this run)", out)
@@ -2214,14 +2217,14 @@ class TestCutRemovedSessionsL2(unittest.TestCase):
     the current SSH client or the manager itself; without conntrack the output says they stay open."""
     ST = {"ifs": {"eth0": {"ip": "10.0.0.5"}}, "mgmt": "eth0", "move_ssh": True,
           "ports": {"ui": 50000, "sensor": 50001, "ssh": 50022}}
-    OUT = ("tcp      6 431999 ESTABLISHED src=192.168.1.125 dst=10.0.0.5 sport=51234 dport=50001 src=172.18.0.2 "
-           "dst=192.168.1.125 sport=8741 dport=51234 [ASSURED] mark=0 use=1\n"
-           "tcp      6 431999 ESTABLISHED src=192.168.1.126 dst=10.0.0.5 sport=51000 dport=50001 src=172.18.0.2 "
-           "dst=192.168.1.126 sport=8741 dport=51000 [ASSURED] mark=0 use=1\n"
+    OUT = ("tcp      6 431999 ESTABLISHED src=192.168.70.125 dst=10.0.0.5 sport=51234 dport=50001 src=172.18.0.2 "
+           "dst=192.168.70.125 sport=8741 dport=51234 [ASSURED] mark=0 use=1\n"
+           "tcp      6 431999 ESTABLISHED src=192.168.70.126 dst=10.0.0.5 sport=51000 dport=50001 src=172.18.0.2 "
+           "dst=192.168.70.126 sport=8741 dport=51000 [ASSURED] mark=0 use=1\n"
            "tcp      6 431999 ESTABLISHED src=10.99.0.7 dst=10.0.0.5 sport=40000 dport=50001 src=172.18.0.2 "
            "dst=10.99.0.7 sport=8741 dport=40000 [ASSURED] mark=0 use=1\n"
-           "tcp      6 431999 ESTABLISHED src=192.168.1.127 dst=10.9.9.9 sport=40001 dport=50001 src=10.9.9.9 "
-           "dst=192.168.1.127 sport=50001 dport=40001 [ASSURED] mark=0 use=1\n")
+           "tcp      6 431999 ESTABLISHED src=192.168.70.127 dst=10.9.9.9 sport=40001 dport=50001 src=10.9.9.9 "
+           "dst=192.168.70.127 sport=50001 dport=40001 [ASSURED] mark=0 use=1\n")
 
     def go(self, old, new, which="/usr/sbin/conntrack", dry=False):
         from unittest import mock
@@ -2242,12 +2245,12 @@ class TestCutRemovedSessionsL2(unittest.TestCase):
         return calls, " ".join(str(a) for c in pr.call_args_list for a in c.args)
 
     def test_removed_source_is_cut_kept_ones_are_not(self):
-        old = {"ui": ["10.99.0.7/32"], "sensor": ["192.168.1.0/24"], "ssh": ["10.99.0.7/32"]}
-        new = dict(old, sensor=["192.168.1.126/32"])
+        old = {"ui": ["10.99.0.7/32"], "sensor": ["192.168.70.0/24"], "ssh": ["10.99.0.7/32"]}
+        new = dict(old, sensor=["192.168.70.126/32"])
         calls, msg = self.go(old, new)
         self.assertEqual(calls, ["/usr/sbin/conntrack -L -p tcp --orig-port-dst 50001",
                                  "/usr/sbin/conntrack -D -p tcp -s 10.99.0.7 -d 10.0.0.5 --orig-port-dst 50001",
-                                 "/usr/sbin/conntrack -D -p tcp -s 192.168.1.125 -d 10.0.0.5 --orig-port-dst 50001"])
+                                 "/usr/sbin/conntrack -D -p tcp -s 192.168.70.125 -d 10.0.0.5 --orig-port-dst 50001"])
         self.assertIn("2 source(s) cut", msg)                   # .126 still allowed; .127 went to another address
 
     def test_without_conntrack_it_says_so(self):
@@ -2325,45 +2328,100 @@ class TestAddDecoyExposureR2L3(unittest.TestCase):
 
 COMPOSE_100 = ("services:\n  console:\n    image: rpot:1.0.0\n    command: [\"console\"]\n"
                "  fs01:\n    image: rpot:1.0.0\n    command: [\"sensor\"]\n")
+COMPOSE_101 = COMPOSE_100.replace("1.0.0", "1.0.1")
+
+
+def legacy_rpot_json(mgmt_ip="10.0.0.5", sensors=None, **console):
+    """rpot.json of a CE 1.0.0 / 1.0.1 manager, as rpotctl init wrote it (same shape in both releases: rpotctl.py
+    cmd_init at the 1.0.0 release and at v1.0.1-local), plus the certificate fingerprint _manager_tls adds. 1.0.x
+    had no retention setting: console.retention_days is absent unless an admin edited the file (`console` kwargs)."""
+    url = f"https://{mgmt_ip}:50000"
+    return {"version": 2, "deployment": "a1b2c3d4", "bait_seed": "00" * 16,
+            "company": {"name": "Contoso Ltd", "domain": "contoso.local", "netbios": "CONTOSO", "token_salt": "s" * 16,
+                        "profile": "smb", "web_theme": "webmail", "users": []},
+            "network": {"mode": "host", "console_ip": None},
+            "console": {"url": url, "canary_url": url, "admin_token": "T" * 24, "ui_port": 50000, "sensor_port": 50001,
+                        "public_ip": None, "mgmt_ip": mgmt_ip, "fingerprint": "AB" * 32, **console},
+            "sensors": sensors if sensors is not None else [
+                {"name": "FS01", "role": "windows-file-server", "ip": mgmt_ip, "iface": "eth0"}],
+            "allowlist": [], "internal_nets": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
+            "logs": {"alerts": True, "events": False, "max_mb": 50, "keep": 90}, "alerts": {"min_level": 3},
+            "tokens": {}}
 
 
 class TestUpdateInPlace(unittest.TestCase):
-    """RC-35: sudo ./install.sh update (1.0.0 → 1.0.1 in place). Dry-run against a fake install: nothing written."""
+    """RC-35 / RC-87: sudo ./install.sh update (1.0.0 or 1.0.1 → this release, in place). Dry-run against a fake
+    install with a real 1.0.x rpot.json: nothing written."""
+
+    def update(self, inputs, *args, compose=COMPOSE_100):
+        return run_add(inputs, TWO, *args, mode="update", compose=compose, cfg_extra=legacy_rpot_json())
 
     def test_manager_dry_run_plan(self):
-        rc, out = run_add([], TWO, "--yes", mode="update", compose=COMPOSE_100)
+        rc, out = self.update([], "--yes")
         self.assertEqual(rc, 0, out[-2500:])
-        self.assertIn("Update ReD-Pot manager 1.0.0 → 1.0.1", out)
+        self.assertIn(f"Update ReD-Pot manager 1.0.0 → {VERSION}", out)
         self.assertIn("would back up to", out)
         self.assertIn("the console database (sqlite backup API)", out)
         self.assertIn("ctl compose -d /d --ui-bind 10.0.0.5", out)
         self.assertIn("would write", out)                                  # firewall.sh (make-before-break)
         self.assertIn("systemctl restart redpot", out)
-        self.assertIn("ReD-Pot manager updated to 1.0.1", out)
+        self.assertIn(f"ReD-Pot manager updated to {VERSION}", out)
         self.assertNotIn("ctl init", out)                                  # persona / baits / token kept
         self.assertLess(out.index("would back up to"), out.index("ctl compose"))   # backup before any change
+        self.assertIn("This install keeps events 90 days (the 1.0.0 default)", out)   # 1.0.2 retention step ran
+        self.assertIn("Events will be kept 30 days", out)                  # --yes, nothing set: the 1.0.2 default
+        self.assertLess(out.index("Event retention after the update"), out.index("Update now?"))
+
+    def test_manager_dry_run_plan_from_1_0_1(self):
+        rc, out = self.update([], "--yes", compose=COMPOSE_101)
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn(f"Update ReD-Pot manager 1.0.1 → {VERSION}", out)
+        self.assertIn("This install keeps events 90 days (the 1.0.1 default)", out)
+        self.assertIn(f"ReD-Pot manager updated to {VERSION}", out)
 
     def test_already_up_to_date(self):
-        rc, out = run_add([], TWO, "--yes", mode="update", compose=COMPOSE_100.replace("1.0.0", "1.0.1"))
+        rc, out = self.update([], "--yes", compose=COMPOSE_100.replace("1.0.0", VERSION))
         self.assertEqual(rc, 0, out[-1500:])
-        self.assertIn("is already up to date (1.0.1)", out)
+        self.assertIn(f"is already up to date ({VERSION})", out)
         self.assertNotIn("would back up", out)
+        self.assertNotIn("Event retention after the update", out)
 
     def test_unsupported_and_unknown_versions_refused(self):
-        for comp, msg in ((COMPOSE_100.replace("1.0.0", "0.4.0"), "no in-place update from 0.4.0 to 1.0.1"),
+        for comp, msg in ((COMPOSE_100.replace("1.0.0", "0.4.0"), f"no in-place update from 0.4.0 to {VERSION}"),
                           (COMPOSE_100.replace("rpot:1.0.0\n    command: [\"sensor\"]", "rpot:0.9.9\n    command: [\"sensor\"]"),
                            "cannot tell the installed version"),
                           ("services: {}\n", "cannot tell the installed version")):
-            rc, out = run_add([], TWO, "--yes", mode="update", compose=comp)
+            rc, out = self.update([], "--yes", compose=comp)
             self.assertNotEqual(rc, 0, comp)
             self.assertIn(msg, out)
             self.assertNotIn("would back up", out)
 
     def test_interactive_cancel(self):
-        rc, out = run_add(["n"], TWO, mode="update", compose=COMPOSE_100)
+        """The retention question is answered (Enter = the 1.0.2 default), then "Update now?" is cancelled."""
+        rc, out = self.update(["", "n"])
         self.assertNotEqual(rc, 0)
+        self.assertIn("Event retention after the update?", out)
+        self.assertIn("30 days (1.0.2 default)", out)
+        self.assertIn("keep 90 days", out)
         self.assertIn("Update now? (y/n) [y]", out)
         self.assertIn("cancelled — nothing changed", out)
+        self.assertNotIn("would back up", out)
+        self.assertLess(out.index("Event retention after the update?"), out.index("Update now?"))
+
+    def test_interactive_keep_retention_then_update(self):
+        rc, out = self.update(["2", "y"])                  # 2 = keep the 90 days the 1.0.0 install had
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("Update now? (y/n) [y]", out)
+        self.assertIn("would back up to", out)
+        self.assertIn(f"ReD-Pot manager updated to {VERSION}", out)
+
+    def test_explicit_legacy_retention_is_the_default(self):
+        """A 1.0.x rpot.json with console.retention_days (edited by hand) keeps that value unattended."""
+        rc, out = run_add([], TWO, "--yes", mode="update", compose=COMPOSE_100,
+                          cfg_extra=legacy_rpot_json(retention_days=60))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("This install keeps events 60 days.", out)
+        self.assertIn("Events will be kept 60 days", out)
 
     def test_sensor_dry_run(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2377,8 +2435,9 @@ class TestUpdateInPlace(unittest.TestCase):
                                capture_output=True, text=True, env=env, timeout=60)
             out = ANSI.sub("", p.stdout + p.stderr)
             self.assertEqual(p.returncode, 0, out[-1500:])
-            self.assertIn("Update ReD-Pot sensor 1.0.0 → 1.0.1", out)
-            self.assertIn("would set image rpot:1.0.1", out)
+            self.assertIn(f"Update ReD-Pot sensor 1.0.0 → {VERSION}", out)
+            self.assertIn(f"would set image rpot:{VERSION}", out)
+            self.assertNotIn("Event retention after the update", out)           # a sensor has no database
             self.assertIn("systemctl restart redpot-sensor", out)
             self.assertNotIn("database (sqlite backup API)", out)
             self.assertEqual(open(os.path.join(d, "docker-compose.yml")).read().count("rpot:1.0.0"), 2)   # untouched
@@ -2396,9 +2455,10 @@ class TestUpdateBackupAndRollback(unittest.TestCase):
         self.addCleanup(self.td.cleanup)
         self.d = os.path.join(self.td.name, "manager")
         os.makedirs(self.d)
+        self.old_cfg = json.dumps(legacy_rpot_json(), indent=2)          # what the 1.0.0 install has (RC-87)
         for n, t in (("docker-compose.yml", COMPOSE_100), ("firewall.sh", "#!/bin/sh\n# OLD 1.0.0\n"),
                      ("installer.json", json.dumps({"mgmt_ip": "10.0.0.5", "ports": {"ui": 50000}})),
-                     ("rpot.json", '{"version": 2, "old": true}')):
+                     ("rpot.json", self.old_cfg)):
             open(os.path.join(self.d, n), "w").write(t)
         if os.geteuid() == 0:                           # as rpotctl compose leaves them: the console (10001) reads them
             os.chown(os.path.join(self.d, "rpot.json"), 10001, 10001)
@@ -2426,11 +2486,22 @@ class TestUpdateBackupAndRollback(unittest.TestCase):
         self.calls.append(t)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    def local_db_helper(self, image, code, args, timeout, out_dir=None, memory="256m", heartbeat=None):
+        """The helper container's child code run directly as the test user, container paths mapped to the fixture."""
+        self.r.helper_argv(image, "t", code, args, out_dir, memory)
+        a = [self.db if x == self.r.HELPER_DB else (out_dir + x[len(self.r.HELPER_OUT):]
+                                                   if out_dir and x.startswith(self.r.HELPER_OUT + "/") else x)
+             for x in args]
+        return subprocess.run([sys.executable, "-I", "-c", self.r._CHILD_PRELUDE + code, *a], capture_output=True,
+                              text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
     def patches(self):
         m = self.mock
         return [m.patch.object(self.r, "UNIT_FILE", os.path.join(self.td.name, "{}.service")),
                 m.patch.object(self.r, "UPDATE_BACKUP_ROOT", self.broot),
                 m.patch.object(self.r, "_db_path", lambda kind, d: self.db),
+                m.patch.object(self.r, "_fs", lambda p: (1, 1 << 40, 1 << 41)),   # 1.0.2 space pre-check: ample room
+                m.patch.object(self.r, "db_helper", self.local_db_helper),          # the 10001 helper container, run locally
                 m.patch.object(self.r, "run", self.fake_run),
                 m.patch.object(self.r, "firewall_in_effect", lambda d: True),
                 m.patch.object(self.r, "wait_https", lambda h, p, secs=90: self.https),
@@ -2445,8 +2516,10 @@ class TestUpdateBackupAndRollback(unittest.TestCase):
 
     def break_install(self):
         """What a failed update leaves: new files, written as root."""
-        for n, t in (("docker-compose.yml", "image: rpot:1.0.1\n"), ("firewall.sh", "#!/bin/sh\n# NEW\n"),
-                     ("rpot.json", '{"version": 2, "new": true}')):
+        new_cfg = legacy_rpot_json()
+        new_cfg["console"]["retention"] = {"events": 30}
+        for n, t in (("docker-compose.yml", f"image: rpot:{VERSION}\n"), ("firewall.sh", "#!/bin/sh\n# NEW\n"),
+                     ("rpot.json", json.dumps(new_cfg))):
             p = os.path.join(self.d, n)
             open(p, "w").write(t)
             os.chown(p, 0, 0) if os.geteuid() == 0 else None
@@ -2488,7 +2561,7 @@ class TestUpdateBackupAndRollback(unittest.TestCase):
         if os.geteuid() == 0:
             self.assertEqual((st.st_uid, st.st_gid), (10001, 10001))
         self.assertEqual(os.stat(self.unit).st_mode & 0o777, 0o644)
-        self.assertEqual(open(os.path.join(self.d, "rpot.json")).read(), '{"version": 2, "old": true}')
+        self.assertEqual(open(os.path.join(self.d, "rpot.json")).read(), self.old_cfg)
         self.assertEqual(open(os.path.join(self.d, "docker-compose.yml")).read(), COMPOSE_100)
         self.assertEqual(open(os.path.join(self.d, "firewall.sh")).read(), "#!/bin/sh\n# OLD 1.0.0\n")
         self.assertEqual(open(self.unit).read(), "[Unit]\n# OLD\n")
@@ -2531,14 +2604,21 @@ class TestUpdateBackupAndRollback(unittest.TestCase):
                 sys.stdout = out
             return " ".join(str(a) for c in die.call_args_list for a in c.args)
 
+    def written_retention(self):
+        return json.load(open(os.path.join(self.d, "rpot.json")))["console"].get("retention")
+
     def test_failed_update_rolls_back_everything(self):
+        seen = []
+
         def broken(d):
+            seen.append(self.written_retention())       # the 1.0.2 retention step wrote rpot.json before this step
             self.break_install()
             return False
         msg = self.run_update(broken)
+        self.assertEqual(seen, [{"events": 30}])
         self.assertIn("ROLLED BACK", msg)
         self.assertIn("runs 1.0.0 again (image rpot:1.0.0)", msg)
-        self.assertEqual(open(os.path.join(self.d, "rpot.json")).read(), '{"version": 2, "old": true}')
+        self.assertEqual(open(os.path.join(self.d, "rpot.json")).read(), self.old_cfg)
         self.assertFalse(os.path.exists(os.path.join(self.broot, "update-in-progress-manager.json")))   # done
 
     def test_any_exception_rolls_back(self):
@@ -2561,7 +2641,7 @@ class TestUpdateBackupAndRollback(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.broot, "update-in-progress-manager.json")))
 
     def start_marker(self, b, **extra):
-        mk = {"from": "1.0.0", "to": "1.0.1", "backup": b, "dir": self.d, "started": "x",
+        mk = {"from": "1.0.0", "to": VERSION, "backup": b, "dir": self.d, "started": "x",
               "seen": {k: [h] for k, h in self.r._file_hashes("manager", self.d).items()}}
         mk.update(extra)
         self.r.write_private(os.path.join(self.broot, "update-in-progress-manager.json"), json.dumps(mk))
@@ -2726,20 +2806,27 @@ class TestUpdateEndToEnd(TestUpdateBackupAndRollback):
 
     def setUp(self):
         super().setUp()
-        json.dump({"version": 2, "network": {"mode": "host"}, "console": {"mgmt_ip": "10.0.0.5"},
-                   "sensors": [{"name": "FS01", "role": "windows-file-server", "ip": "10.0.0.5", "iface": "eth0"}],
-                   "tokens": {}}, open(os.path.join(self.d, "rpot.json"), "w"))
+        self.write_cfg(legacy_rpot_json())              # RC-87: the rpot.json a real 1.0.0 / 1.0.1 manager has
+        self.live.execute("ALTER TABLE events ADD COLUMN ts TEXT")             # the 1.0.x events table has ts + ev_ts,
+        self.live.execute("UPDATE events SET ts = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || (500 - id) || ' hours')")
+        self.live.execute("CREATE INDEX ev_ts ON events(ts)")                  # so the retention preview really probes
+        self.live.commit()
         json.dump({"mgmt": "eth0", "mgmt_ip": "10.0.0.5", "ports": {"ui": 50000, "sensor": 50001, "ssh": 50022},
                    "move_ssh": True, "pin_ssh": False, "public_ip": None,
                    "allow": {"ui": ["10.99.0.7/32"], "sensor": ["10.99.0.7/32"], "ssh": ["10.99.0.7/32"]}},
                   open(os.path.join(self.d, "installer.json"), "w"))
+
+    def write_cfg(self, cfg):
+        with open(os.path.join(self.d, "rpot.json"), "w") as f:
+            json.dump(cfg, f, indent=2)
 
     def fake_run(self, cmd, check=True, capture=False, quiet=False, env=None, new_session=False):
         t = cmd if isinstance(cmd, str) else " ".join(cmd)
         self.calls.append(t)
         if "ctl compose" in t:                          # what rpotctl compose does inside the new image
             comp = os.path.join(self.compose_dir, "docker-compose.yml")
-            open(comp, "w").write(COMPOSE_100.replace("rpot:1.0.0-hotfix1", "rpot:1.0.0").replace("1.0.0", "1.0.1"))
+            open(comp, "w").write(f"services:\n  console:\n    image: rpot:{VERSION}\n    command: [\"console\"]\n"
+                                  f"  fs01:\n    image: rpot:{VERSION}\n    command: [\"sensor\"]\n")
         out = "relay\ndecoy\n" if "ps --status running" in t else ""
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
@@ -2763,12 +2850,20 @@ class TestUpdateEndToEnd(TestUpdateBackupAndRollback):
                 sys.stdout = stdout
             return " ".join(str(a) for c in out.call_args_list for a in c.args)
 
+    def cfg(self):
+        return json.load(open(os.path.join(self.d, "rpot.json")))
+
     def test_successful_manager_update(self):
         msg = self.run_real_update()
-        self.assertIn("ReD-Pot manager updated to 1.0.1", msg)
+        self.assertIn(f"ReD-Pot manager updated to {VERSION}", msg)
         self.assertNotIn("ROLLED BACK", msg)
         self.assertNotIn("did not finish", msg)
-        self.assertEqual(self.r.installed_version(self.d), "1.0.1")
+        self.assertEqual(self.r.installed_version(self.d), VERSION)
+        self.assertIn("This install keeps events 90 days (the 1.0.0 default)", msg)
+        self.assertIn("Stored events: ~500", msg)                                  # the probe read the database
+        self.assertEqual(self.cfg()["console"]["retention"], {"events": 30})       # --yes: the 1.0.2 default
+        self.assertEqual(self.cfg()["console"]["admin_token"], "T" * 24)           # the rest of rpot.json is kept
+        self.assertEqual(self.cfg()["sensors"], legacy_rpot_json()["sensors"])
         self.assertIn("dropgen", open(os.path.join(self.d, "firewall.sh")).read())   # new make-before-break script
         self.assertIn("systemctl restart redpot", self.calls)
         self.assertFalse(os.path.exists(os.path.join(self.broot, "update-in-progress-manager.json")))
@@ -2781,9 +2876,27 @@ class TestUpdateEndToEnd(TestUpdateBackupAndRollback):
         self.assertEqual(self.r.installed_images(self.d), ["rpot:1.0.0-hotfix1", "rpot:1.0.0"])
         self.assertEqual(self.r.installed_version(self.d), "1.0.0")
         msg = self.run_real_update()
-        self.assertIn("The hotfix rpot:1.0.0-hotfix1 on this manager is superseded by 1.0.1", msg)
-        self.assertIn("ReD-Pot manager updated to 1.0.1", msg)
+        self.assertIn(f"The hotfix rpot:1.0.0-hotfix1 on this manager is superseded by {VERSION}", msg)
+        self.assertIn(f"ReD-Pot manager updated to {VERSION}", msg)
+        self.assertEqual(self.r.installed_version(self.d), VERSION)
+        self.assertEqual(self.cfg()["console"]["retention"], {"events": 30})
+
+    def test_successful_update_from_1_0_1(self):
+        """1.0.1 → this release; an explicit console.retention_days (hand-edited in 1.0.x) is kept as
+        console.retention.events and the old key is replaced."""
+        open(os.path.join(self.d, "docker-compose.yml"), "w").write(COMPOSE_101)
+        self.write_cfg(legacy_rpot_json(retention_days=60))
         self.assertEqual(self.r.installed_version(self.d), "1.0.1")
+        msg = self.run_real_update()
+        self.assertIn(f"Update ReD-Pot manager 1.0.1 → {VERSION}", msg)
+        self.assertIn(f"ReD-Pot manager updated to {VERSION}", msg)
+        self.assertNotIn("ROLLED BACK", msg)
+        self.assertEqual(self.r.installed_version(self.d), VERSION)
+        con = self.cfg()["console"]
+        self.assertEqual(con["retention"], {"events": 60})
+        self.assertNotIn("retention_days", con)
+        self.assertFalse(os.path.exists(os.path.join(self.broot, "update-in-progress-manager.json")))
+        self.assertEqual(len([n for n in os.listdir(self.broot) if n.endswith("-manager-1.0.1")]), 1)
 
     def test_successful_sensor_update(self):
         sd = os.path.join(self.td.name, "sensor")
@@ -2792,8 +2905,8 @@ class TestUpdateEndToEnd(TestUpdateBackupAndRollback):
         open(os.path.join(sd, "docker-compose.yml"), "w").write(
             "services:\n  relay:\n    image: rpot:1.0.0\n  web01:\n    image: rpot:1.0.0\n")
         msg = self.run_real_update("sensor", sd)
-        self.assertIn("ReD-Pot sensor updated to 1.0.1", msg)
-        self.assertEqual(self.r.installed_version(sd), "1.0.1")
+        self.assertIn(f"ReD-Pot sensor updated to {VERSION}", msg)
+        self.assertEqual(self.r.installed_version(sd), VERSION)
         self.assertIn("systemctl restart redpot-sensor", self.calls)
         self.assertFalse(os.path.exists(os.path.join(self.broot, "update-in-progress-sensor.json")))
 

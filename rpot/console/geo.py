@@ -62,7 +62,9 @@ class Geo:
     def available(self):
         return bool(self.city or self.country)
 
-    @lru_cache(maxsize=50000)
+    # RC-79: 16384 answers (~500 B each, ~8 MiB); a world map has at most 5,000 sources and a miss is a few
+    # microseconds of mmdb read. 50,000 filled to ~25 MiB from the alert lines of one-off internet sources.
+    @lru_cache(maxsize=16384)
     def lookup(self, ip):
         a = ip_obj(ip)                 # ::ffff:a.b.c.d is looked up as a.b.c.d
         if a is None or not a.is_global:

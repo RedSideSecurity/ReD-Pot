@@ -4,7 +4,7 @@ import socket
 import threading
 import time
 
-from rpot.common.events import new_session
+from rpot.common.events import mark_udp_thread, new_session
 from rpot.common.iputil import ip_obj
 
 
@@ -850,6 +850,7 @@ def serve_udp(ctx, port, handler, proto, name=None, host=None, per_sec=10):
     rl = RateLimit(per_sec=per_sec, burst=per_sec * 2)
 
     def loop(s):
+        mark_udp_thread()                       # RC-58: events from here have forgeable sources (FloodGate udp lane)
         while s.fileno() != -1:
             try:
                 data, addr = s.recvfrom(4096)

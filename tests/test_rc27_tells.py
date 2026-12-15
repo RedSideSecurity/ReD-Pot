@@ -27,11 +27,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 from rpot import baits as B  # noqa: E402
 from test_dc_dns import DCBase, one  # noqa: E402
 
-SENSORS = [{"name": "RS-FS-02", "role": "windows-file-server", "ip": "192.168.56.108"},
-           {"name": "RS-DC-01", "role": "windows-domain-controller", "ip": "192.168.1.190"},
-           {"name": "RS-BKP-03", "role": "ftp-backup-server", "ip": "192.168.1.191"},
-           {"name": "RS-WEB-04", "role": "linux-web-hosting", "ip": "192.168.1.192"},
-           {"name": "RS-DNS-05", "role": "linux-dns-server", "ip": "192.168.1.193"}]
+SENSORS = [{"name": "RS-FS-02", "role": "windows-file-server", "ip": "192.168.76.108"},
+           {"name": "RS-DC-01", "role": "windows-domain-controller", "ip": "192.168.70.190"},
+           {"name": "RS-BKP-03", "role": "ftp-backup-server", "ip": "192.168.70.191"},
+           {"name": "RS-WEB-04", "role": "linux-web-hosting", "ip": "192.168.70.192"},
+           {"name": "RS-DNS-05", "role": "linux-dns-server", "ip": "192.168.70.193"}]
 
 
 def _tree(seed=5):
@@ -235,7 +235,7 @@ class TestNbnsMac(unittest.TestCase):
             with open(os.path.join(d, dev, "address"), "w") as f:
                 f.write(mac + "\n")
 
-    def ctx(self, ip="192.168.56.108"):
+    def ctx(self, ip="192.168.76.108"):
         return SimpleNamespace(name="RS-FS-02", netbios="REDSIDESECURITY", em=SimpleNamespace(sensor_ip=ip))
 
     def test_mac_of_the_decoy_interface(self):
@@ -245,12 +245,12 @@ class TestNbnsMac(unittest.TestCase):
             with mock.patch.dict(os.environ, {"RPOT_SENSOR_IFACE": "enp0s8"}, clear=False):
                 os.environ.pop("RPOT_BIND_IP", None)
                 self.assertEqual(dcudp.nb_mac(self.ctx(), d), bytes.fromhex("080027ccdd02"))
-            with mock.patch.dict(os.environ, {"RPOT_BIND_IP": "192.168.56.108"}, clear=False), \
+            with mock.patch.dict(os.environ, {"RPOT_BIND_IP": "192.168.76.108"}, clear=False), \
                     mock.patch.object(dcudp, "bind_device", lambda: "enp0s3"):
                 self.assertEqual(dcudp.nb_mac(self.ctx(), d), bytes.fromhex("080027aabb01"))
             with mock.patch.object(dcudp, "bind_device", lambda: None), \
                     mock.patch.object(dcudp.socket, "if_nameindex", lambda: [(1, "lo"), (2, "enp0s3"), (3, "enp0s8")]), \
-                    mock.patch.object(dcudp, "iface_ipv4", lambda n: "192.168.56.108" if n == "enp0s8" else None):
+                    mock.patch.object(dcudp, "iface_ipv4", lambda n: "192.168.76.108" if n == "enp0s8" else None):
                 self.assertEqual(dcudp.nb_mac(self.ctx(), d), bytes.fromhex("080027ccdd02"))   # holds the sensor IP
             with mock.patch.object(dcudp, "bind_device", lambda: "../../etc"), \
                     mock.patch.object(dcudp.socket, "if_nameindex", lambda: [(1, "lo")]):

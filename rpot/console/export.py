@@ -25,7 +25,7 @@ from rpot.console.scoring import LEVEL_NAMES
 
 MAX_DAYS = 366
 MAX_BYTES = 200 * 2 ** 20           # hard cap on one export document (bytes on the wire)
-BATCH_BYTES = 4 * 2 ** 20           # largest chunk handed to the WSGI server
+BATCH_BYTES = 512 * 2 ** 10        # largest chunk handed to the WSGI server (4 MiB chunks: ~30 MiB more peak memory)
 FETCH_ROWS = 500
 WALL_SECONDS = 600                  # HTTP exports give up (without "complete") after 10 min
 MIN_DATE = date(2000, 1, 1)
@@ -75,6 +75,16 @@ AR_COLS = ("id", "ts", "incident_id", "level")
 INC_ROW_OVERHEAD = 320              # keys, kind, level_name, nulls, separators
 AR_ROW_OVERHEAD = 128
 DOC_OVERHEAD = 2048                 # meta + envelope
+
+# Incidents in the range = those whose [first_ts, last_ts] overlaps [start, end). RC-84 (QA N-5): the range is read
+# on inc_span(last_ts, first_ts): last_ts >= start bounds the scan (a recent day reads only the incidents active since
+# then) and first_ts < end is tested on the index entry, so the table row is read only for a match (SQLite deferred
+# seek). The unary + keeps first_ts out of the index choice for WHERE and ORDER BY: an index on first_ts alone (the
+# 1.0.2 RC inc_first) serves only the end bound, which for a recent day is every incident, each read as a random table
+# row (4-week DB, 545k incidents: 43-48 s for an empty day). Before inc_span is built (deferred after a big update)
+# the same statement is one table scan, never the first_ts range. Same semantics: + changes no value or comparison.
+INC_RANGE = "+first_ts < ? AND last_ts >= ?"            # parameters (end, start)
+INC_ORDER = "+first_ts, id"
 
 _DUMP = {"ensure_ascii": True, "separators": (",", ":"), "allow_nan": False}
 
@@ -143,20 +153,41 @@ def open_snapshot(db_path):
     return conn
 
 
-def stats(conn, rng):
-    """Row counts and an upper-bound size estimate of the export document for `rng` (start_iso, end_iso)."""
+def stats(conn, rng, limit=None):
+    """Row counts and an upper-bound size estimate of the export document for `rng` (start_iso, end_iso).
+    limit (pentest P-5): stop adding up row sizes once the estimate passes `limit` (the export is refused anyway),
+    so a too-large range costs at most about `limit` bytes of rows read instead of every row of the range. `bytes`
+    is then only known to be > limit. The counts come from the range indexes and are always exact."""
     start, end = rng
     inc_bytes = " + ".join(_blen(c) for c in INC_COLS)
-    n_inc, b_inc = conn.execute(
-        f"SELECT COUNT(*), COALESCE(SUM(6 * ({inc_bytes}) + {INC_ROW_OVERHEAD}), 0) FROM incidents "
-        "WHERE first_ts < ? AND last_ts >= ?", (end, start)).fetchone()
     ar_bytes = " + ".join(_blen(c) for c in AR_COLS)
     rec = (f"CASE WHEN typeof(record) = 'text' THEN {_blen('record')} + 4 * ({_blen('record')} - LENGTH(record)) "
            f"ELSE 6 * {_blen('record')} END")
-    n_ar, b_ar = conn.execute(
-        f"SELECT COUNT(*), COALESCE(SUM(6 * ({ar_bytes}) + {rec} + {AR_ROW_OVERHEAD}), 0) FROM alert_records "
-        "WHERE ts >= ? AND ts < ?", (start, end)).fetchone()
-    return {"incidents": n_inc, "alerts": n_ar, "bytes": int(b_inc) + int(b_ar) + DOC_OVERHEAD}
+    inc_est = f"6 * ({inc_bytes}) + {INC_ROW_OVERHEAD}"
+    ar_est = f"6 * ({ar_bytes}) + {rec} + {AR_ROW_OVERHEAD}"
+    if limit is None:
+        n_inc, b_inc = conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM({inc_est}), 0) FROM incidents WHERE {INC_RANGE}", (end, start)).fetchone()
+        n_ar, b_ar = conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM({ar_est}), 0) FROM alert_records WHERE ts >= ? AND ts < ?",
+            (start, end)).fetchone()
+        return {"incidents": n_inc, "alerts": n_ar, "bytes": int(b_inc) + int(b_ar) + DOC_OVERHEAD}
+    n_inc = conn.execute(f"SELECT COUNT(*) FROM incidents WHERE {INC_RANGE}", (end, start)).fetchone()[0]
+    n_ar = conn.execute("SELECT COUNT(*) FROM alert_records WHERE ts >= ? AND ts < ?", (start, end)).fetchone()[0]
+    total = DOC_OVERHEAD
+    for sql, params in ((f"SELECT {inc_est} FROM incidents WHERE {INC_RANGE}", (end, start)),
+                        (f"SELECT {ar_est} FROM alert_records WHERE ts >= ? AND ts < ?", (start, end))):
+        if total > limit:
+            break
+        cur = conn.execute(sql, params)
+        while total <= limit:
+            rows = cur.fetchmany(FETCH_ROWS)
+            if not rows:
+                break
+            for (b,) in rows:
+                total += int(b or 0)
+        cur.close()
+    return {"incidents": n_inc, "alerts": n_ar, "bytes": total}
 
 
 def build_meta(d1, d2, st):
@@ -228,7 +259,7 @@ def alert_row(r):
 def _pieces(conn, rng, meta):
     start, end = rng
     yield '{"meta":' + json.dumps(meta, **_DUMP) + ',"incidents":['
-    cur = conn.execute("SELECT * FROM incidents WHERE first_ts < ? AND last_ts >= ? ORDER BY first_ts, id", (end, start))
+    cur = conn.execute(f"SELECT * FROM incidents WHERE {INC_RANGE} ORDER BY {INC_ORDER}", (end, start))
     sep = ""
     while True:
         rows = cur.fetchmany(FETCH_ROWS)

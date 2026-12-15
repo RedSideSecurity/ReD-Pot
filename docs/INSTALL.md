@@ -1,6 +1,6 @@
 # Installing and running ReD-Pot
 
-This guide covers ReD-Pot Community Edition 1.0.1 from a fresh server to day-2 operations. If you only want the short
+This guide covers ReD-Pot Community Edition 1.0.2 from a fresh server to day-2 operations. If you only want the short
 version, see [Quick start in the README](../README.md#quick-start).
 
 - [1. What you need](#1-what-you-need)
@@ -16,6 +16,9 @@ version, see [Quick start in the README](../README.md#quick-start).
 - [10. Uninstall](#10-uninstall)
 - [11. Troubleshooting](#11-troubleshooting)
 - [12. Lab without real servers](#12-lab-without-real-servers)
+
+Related: [ADMIN.md](ADMIN.md) (retention, internet noise, flood limits, low disk, sizing) · [PUBLIC-VPS.md](PUBLIC-VPS.md)
+(ReD-Pot Community Edition on an internet-facing server) · [API.md](API.md) (console API pages).
 
 ---
 
@@ -39,7 +42,7 @@ version, see [Quick start in the README](../README.md#quick-start).
 |---|---|---|---|
 | **Manager** + local decoys: CPU | 1 vCPU | 2 vCPU | ~0–1 % idle |
 | RAM | 1 GB | 2–4 GB | ~140 MB for the manager + 2 decoys (1.0.0); about 50 MB per extra decoy |
-| Disk | 5 GB free | 20 GB SSD (90 days of events, alert archives) | image ~290 MB |
+| Disk | 5 GB free | 20 GB SSD (30 days of events, alert archives); internet-facing: see [sizing](ADMIN.md#sizing) | image ~290 MB |
 | Interfaces | 1 (holds **one** local decoy, which shares the management IP) | **2 to 4**: one for management, one per decoy | — |
 | **Sensor** (another server): CPU / RAM | 1 vCPU / 512 MB | 1 vCPU / 1 GB | ~100 MB RAM |
 | Disk | 3 GB free | 5 GB | — |
@@ -85,14 +88,42 @@ cd ReD-Pot
 sudo ./install.sh            # choose [1] Manager + decoys
 ```
 
-The installer **downloads the prebuilt image** `ghcr.io/redsidesecurity/red-pot:1.0.1` and checks that it was built
-from exactly the code you cloned (SHA-256 label). If the check fails, you changed the code, or there is no internet, it
-builds the image `rpot:1.0.1` locally instead (a few minutes). Force a local build with `--build`.
+The installer **downloads the prebuilt image** `ghcr.io/redsidesecurity/red-pot` **by its digest**:
+1. It reads `red-pot-image.json` from the GitHub Release of your version
+   (`https://github.com/RedSideSecurity/ReD-Pot/releases/download/v1.0.2/red-pot-image.json`, HTTPS only). The file
+   lists the image digest and the source hash of the release.
+2. If the source hash differs from your checkout (you changed the code or are on a newer commit), it downloads
+   nothing and builds locally.
+3. Otherwise it runs `docker pull ghcr.io/redsidesecurity/red-pot@sha256:…`. Docker checks the downloaded content
+   against that digest, so an image pushed later under the same tag is never used.
+4. As an extra check, the image's source-hash label must match your checkout. The image is then tagged `rpot:1.0.2`.
+
+If any step fails (no internet, GitHub or ghcr.io unreachable, no release for this version), it builds the image
+`rpot:1.0.2` locally from your checkout instead (a few minutes). It never uses a prebuilt image it could not check.
+Force a local build with `--build`. An image already tagged `rpot:1.0.2` on the server (an earlier install, a local
+build, or a `docker load`, see below) is reused when its source-hash label matches your checkout.
 
 The prebuilt image (linux/amd64 and linux/arm64) is built and published only by the release workflow
-(`.github/workflows/release.yml`) from the tagged commit, after the full test suite passes. Its source-hash label is
-computed with the installer's own `src_hash()`, so a clean clone of the same tag always matches. To check where an
-image came from: `gh attestation verify oci://ghcr.io/redsidesecurity/red-pot:1.0.1 --repo RedSideSecurity/ReD-Pot`.
+(`.github/workflows/release.yml`) from the tagged commit, after the full test suite passes. `red-pot-image.json` is
+attached to the release only after the pushed image passed the workflow's checks. The image digest is also shown in
+the release notes. To check where an image came from (needs the GitHub CLI):
+`gh attestation verify oci://ghcr.io/redsidesecurity/red-pot:1.0.2 --repo RedSideSecurity/ReD-Pot`.
+
+**Servers without internet access.** A local build also needs the internet (Debian and Python packages). Instead,
+on a machine with internet access and Docker:
+
+```bash
+digest=sha256:…    # "digest" in red-pot-image.json or in the release notes of v1.0.2
+docker pull ghcr.io/redsidesecurity/red-pot@$digest
+gh attestation verify oci://ghcr.io/redsidesecurity/red-pot@$digest --repo RedSideSecurity/ReD-Pot   # optional
+docker tag ghcr.io/redsidesecurity/red-pot@$digest rpot:1.0.2
+docker save rpot:1.0.2 | gzip > red-pot-1.0.2.tar.gz
+```
+
+Copy `red-pot-1.0.2.tar.gz` and a checkout of the `v1.0.2` tag to the server, then run
+`gunzip -c red-pot-1.0.2.tar.gz | sudo docker load` and `sudo ./install.sh`. Docker must already be installed on the
+server. The installer uses the loaded `rpot:1.0.2` when its source-hash label matches the checkout. The digest check
+happened on the machine that downloaded the image, so do it there.
 
 The wizard has 5 steps and a review screen. Type `back` at any question to return to the previous step;
 nothing is changed until you press Enter on the review screen. `Ctrl+C` quits without changes.
@@ -117,7 +148,7 @@ the firewall plan and what happens to host SSH. When a decoy shares the manageme
 lists the host services that listen on that interface today (other than host SSH) and become unreachable there, for
 example a VPN server, and asks you to confirm (default: no). The installer then:
 
-1. installs Docker if needed and gets the `1.0.1` image (download or local build, see above),
+1. installs Docker if needed and gets the `1.0.2` image (download or local build, see above),
 2. generates the persona, the baits and honeytokens, and a new **TLS certificate** for the manager (looks like the company's internal PKI: `CN=<host>.<domain>`, issuer "<Company> Issuing CA"),
 3. starts the manager and the decoys and installs the **`redpot` systemd service** (starts on boot),
 4. if a decoy shares the management interface, moves host SSH to a random port. It listens on the new port first and
@@ -158,8 +189,9 @@ example a VPN server, and asks you to confirm (default: no). The installer then:
     `redpot` service starts after the network is online (usually seconds, up to about two minutes).
 - **Windows decoys** get an iptables rule that sets the IP TTL of their packets to **128**, like real Windows (Linux uses
   64, which OS fingerprinting would notice). If the Windows decoy shares the **management** address, the manager's own
-  traffic from that address (SSH, web UI) also leaves with TTL 128, which is harmless. Kernels without the `xt_TTL`
-  module print a warning and keep TTL 64.
+  traffic from that address (SSH, web UI) also leaves with TTL 128, which is harmless. This includes the reset that a
+  hidden admin port sends to an address that is not allowed, so it looks like every other closed port. Kernels
+  without the `xt_TTL` module print a warning and keep TTL 64.
 
 ```
 ── ReD-Pot is ready ──────────────────────────────
@@ -317,6 +349,8 @@ Point Wazuh, Filebeat, Splunk UF or any log shipper at it. The file rotates dail
 ```
 
 Then run `sudo systemctl restart redpot`. `min_level: 4` records only compromises and honeytokens.
+Public sources on internet-facing decoys have their own, higher threshold (default L4, `sudo ./install.sh noise
+--alert-level 3..5`); the higher of the two applies. See [ADMIN.md](ADMIN.md#alert-level-for-public-sources).
 A decoy that stops reporting for more than 2 minutes raises an **L4 "sensor offline — possible tampering"** alert
 and incident (source `decoy <NAME>`). The dashboard shows a red banner on every tab until it reports again.
 The dashboard also warns when the manager's clock and the browser's differ by more than 2 minutes, or when the
@@ -343,7 +377,7 @@ more than 5 minutes in the future are replaced by the manager's time (the sensor
 The file looks like this:
 
 ```json
-{"meta": {"product": "ReD-Pot", "edition": "community", "version": "1.0.1", "generated": "…",
+{"meta": {"product": "ReD-Pot", "edition": "community", "version": "1.0.2", "generated": "…",
           "range": {"from": "2026-11-01", "to": "2026-11-13", "start": "…", "end": "…"},
           "counts": {"incidents": 31, "alerts": 54}},
  "incidents": [{"id": 32, "kind": "attacker", "src_ip": "172.30.50.50", "subject": …, "first_ts": "…", "last_ts": "…",
@@ -397,8 +431,12 @@ chrome --kiosk --noerrdialogs --disable-infobars "https://10.10.0.5:59952/wall?k
 | Add / remove a local decoy | `sudo ./install.sh add-decoy` · `sudo ./install.sh remove-decoy NAME` |
 | Change the admin allow-lists (web UI, sensor API, host SSH), e.g. a remote sensor got a new address | `sudo ./install.sh set-access` (asks for all three, current lists as defaults) · unattended: `sudo ./install.sh set-access --yes --allow-sensor 192.168.1.0/24` (only the named lists change). Same checks as the install: on an address a decoy shares, a list that is open to anyone or contains the decoy's own LAN is warned about and must be confirmed (with `--yes` it is refused unless you add `--accept-exposure`). It rewrites `firewall.sh` and swaps the rules in without a gap (the old rules stay in effect until the new ones are complete; if they fail, the previous rules and the previous `firewall.sh` stay). Your current SSH client always stays allowed. Web UI / sensor API connections already open from addresses you removed are cut if the `conntrack` tool is installed; otherwise they stay open until they close (`sudo systemctl restart redpot` ends them). Host SSH sessions are never cut automatically (so your own session is safe); the output shows how to list and end them. Unchanged lists change nothing. Persona, baits and the admin token stay |
 | Export incidents and alerts | *Incidents → Export JSON*, or `sudo ./install.sh export --from YYYY-MM-DD --to YYYY-MM-DD` |
-| Show the persona and planted baits (plaintext) | `sudo docker run --rm --user 0 -v /opt/redpot/manager:/d rpot:1.0.1 ctl show -d /d` |
-| Event retention | `"console": {"retention_days": 90}` in `rpot.json` |
+| Show the persona and planted baits (plaintext) | `sudo docker run --rm --user 0 -v /opt/redpot/manager:/d rpot:1.0.2 ctl show -d /d` |
+| Retention (events 30 days by default) | `sudo ./install.sh retention` shows it; `sudo ./install.sh retention --events-days N` (3–90) changes it. Alert records (90 days) and incidents / hosts (365 days) are fixed. See [ADMIN.md](ADMIN.md#retention) |
+| Internet noise gate and public alert level | `sudo ./install.sh noise` (show) · `--off` / `--on`, `--alert-level 3..5` — see [ADMIN.md](ADMIN.md#internet-noise-gate) |
+| Decoy event flood limits | `sudo ./install.sh decoy-limits` (show) · `--bulk-rate N`, `--other-rate N`, `--per-source-min N`, `reset`; on the manager and on each remote decoy host — see [ADMIN.md](ADMIN.md#decoy-event-flood-limits) |
+| Database size and free disk | *Deception → Data retention and storage* (read-only) |
+| Installed version | `sudo ./install.sh version` (installer + every install found) · `sudo docker run --rm rpot:1.0.2 ctl version` |
 | Console behind your own reverse proxy (bait-document beacons) | `"console": {"trust_xff": true, "trusted_proxies": ["10.0.5.20/32"]}` in `rpot.json`, then `sudo systemctl restart redpot`. `X-Forwarded-For` is used only for requests whose TCP peer is in `trusted_proxies` (empty = never, even with `trust_xff`), and only its rightmost entry (the one your proxy adds). A source taken from it is never matched against the allow-list, so it cannot mute a bait alert |
 | Mark an incident | open it → *Acknowledge*, *Close*, *False positive* |
 | New version | `git pull` (or check out the release tag), then `sudo ./install.sh update` on the manager and on every remote sensor — see *Upgrading* below |
@@ -457,37 +495,244 @@ Run `./install.sh --help` for the full list.
 ### Upgrading
 
 `sudo ./install.sh update` updates a manager or a remote sensor in place to the version of the checked-out installer
-(`git pull`, or `git checkout v1.0.1`). Supported step: **1.0.0 → 1.0.1**, also from a 1.0.0 manager with the
-hotfix image (`rpot:1.0.0-hotfix1`), which 1.0.1 supersedes. Persona, baits, admin token, enrolled
+(`git pull`, or `git checkout v1.0.2`). Supported steps: **1.0.0 → 1.0.2** (also from a 1.0.0 manager with the hotfix
+image `rpot:1.0.0-hotfix1`, which 1.0.2 supersedes) and **1.0.1 → 1.0.2**. Persona, baits, admin token, enrolled
 sensors and the database are kept. Update the manager first, then each remote sensor. `--yes` runs it unattended.
+
+> **Updating a 1.0.0 / 1.0.1 manager: you choose the event retention.** 1.0.2 keeps events **30 days** by default
+> (1.0.1: 90 days), alert records 90 days and incidents and hosts 365 days. Before it asks "Update now?", the
+> installer shows how many events are stored, how old the oldest one is and about how many events the first
+> clean-up would delete, and asks which event retention to use: the 1.0.2 default of 30 days, or the value the
+> install has now (90 days, or `console.retention_days` from `rpot.json` if you set it, at most 90). The clean-up
+> starts about 5 minutes after the new console starts and runs in small steps in the background. Deleted events are
+> gone, so export what you need first if in doubt (`sudo ./install.sh export --from YYYY-MM-DD --to YYYY-MM-DD`). The database file does not shrink
+> when rows are deleted; SQLite reuses the space for new data.
+>
+> Unattended (`--yes`): pass the value with `--events-days N` (3 to 90), for example
+> `sudo ./install.sh update --yes --events-days 90`. Without it, an install that set `console.retention_days` keeps
+> that value (at most 90) and every other install switches to 30 days. `sudo ./install.sh retention --events-days N`
+> changes it later at any time. Details: [ADMIN.md](ADMIN.md#retention).
+
+**What `update` does, in order:**
 
 1. It reads the installed version from `docker-compose.yml` and refuses anything but a supported step (on the current
    version it says "already up to date" and changes nothing). The previous image must still be on the host.
-2. **Backup first**, in `/var/backups/redpot/<time>-<manager|sensor>-<version>/` (root only, outside the install
-   directory): the database (copied with the sqlite backup API while the console runs, then checked),
-   `rpot.json` / `conf/sensor.json`, `installer.json`, `docker-compose.yml`, `firewall.sh` and the systemd unit, with
-   each file's owner and mode. Only a Community Edition install is updated. Ctrl-C up to here changes nothing.
-3. It gets the new image the normal way (verified download, or a local build).
-4. Manager: new compose file, `firewall.sh` (with the gap-free rule swap) and unit; the rules are applied, the service
-   restarts, then the console must answer and the decoys must pass the self-test. Sensor: the image tag in its compose
-   file changes and the service restarts; its relay and decoy must be running. Signals (Ctrl-C, a dropped SSH session)
-   are ignored during this part.
-5. **On any failure** (also an unexpected error or a dropped SSH session) the previous files are restored with their
+2. **Manager: space and time check, before it asks "Update now?".** It prints the database size (`rpot.db` + `-wal`),
+   the free space, what the update needs and how long the backup will take:
+
+   ```
+   database            1.7 GiB  (/var/lib/docker/volumes/redpot_console-data/_data/rpot.db + -wal)
+   free on its disk    21.0 GiB  — the copy in /var/backups/redpot is on the same disk: needs 4.2 GiB (copy 1.8 GiB + growth 427 MiB + reserve 2.0 GiB)
+   time                backup: copy ≈ 2 min, check ≈ 25 min (limit 1 h 59 min; checked from memory: 0 % of the copy). The console keeps running and storing events meanwhile; it stops only after the backup, for the restart (about 1-2 min)
+   ```
+
+   (A 3.1 GiB database on a server with less than 1.3 GiB of free memory. With 3.7 GiB free the same check is
+   estimated at about 9 minutes.) When the estimate for copy + check is over 30 minutes, for example an 8 GiB database
+   with 4 GiB of free memory, a second line says so:
+
+   ```
+   long backup         the copy is checked page by page (PRAGMA quick_check); on this disk that may take 1 h 44 min or more. Faster: --backup-dir PATH on a faster (SSD) disk, or free memory (the check is quicker when the copy fits in the page cache). Last resort: --no-db-backup (typed confirmation; a damaged database could then not be restored)
+   ```
+
+   | Needed | When the backup is on the database's disk (the default on a one-disk server) | When the backup is on another disk (`--backup-dir`) |
+   |---|---|---|
+   | backup disk | — | database × 1.05 + 512 MiB |
+   | database disk | database × 1.05 + growth + reserve | growth + reserve |
+
+   *Growth* is the room for the new indexes and the map history: 10 % of the database + 256 MiB. *Reserve* is
+   5 % of the database's file system, at least 1 GiB.
+
+   *Time.* The copy reads the database in order and runs at disk speed (estimate 25 MB/s). The check
+   (`PRAGMA quick_check`) reads every page of the copy, following the indexes, which on a busy install are spread
+   over the whole file. From memory that takes well under a minute per GiB. From disk, the first 2 GiB are read
+   through a memory map, which lets the kernel read neighbouring pages in one go (estimate 4 min per GiB, set on a slow VPS disk so that it errs long); anything
+   beyond 2 GiB would be one random read per page (estimate 15 min per GiB on a small VPS disk). So the installer
+   gives the backup helper as much memory as the server has free (it always leaves 768 MiB to the system and the
+   running console) and first reads into memory, in order, the part of the copy beyond 2 GiB, or the whole copy if it
+   fits. The pre-check shows how much of the copy will be checked from memory. The time limit uses worst-case rates
+   (10 MB/s copy and pre-read, 10 min per GiB in the memory map, 30 min per GiB for random reads, half of a cached
+   part counted as random) times 2, and is at least 10 minutes. When the estimate is over 30 minutes the pre-check says
+   so and names the faster ways: `--backup-dir` on a faster (SSD) disk, or more free memory (stop other services
+   first). `--no-db-backup` stays the last resort.
+
+   If the space is short, it stops **before anything changes**, prints how much is missing and offers three ways out:
+   put the copy on another disk with `--backup-dir`, free space (old update backups in `/var/backups/redpot`,
+   `docker image prune`), or, as a last resort, `--no-db-backup` (below).
+3. **Manager, update from 1.0.0 / 1.0.1: event retention.** Still before "Update now?", it shows the stored events
+   and the estimate for the first clean-up, then asks which event retention to use (see the box above):
+
+   ```
+   This install keeps events 90 days (the 1.0.1 default). 1.0.2 keeps them 30 days by default; alert records 90 days and incidents / hosts 365 days.
+   Stored events: ~6.8M; the oldest is from 2026-10-20 (49 days old).
+   ? Event retention after the update?
+       1) 30 days (1.0.2 default) — the first clean-up deletes ~2.6M events
+       2) keep 90 days — the first clean-up deletes no events
+   ```
+
+   Enter takes option 1 (the value `--yes` would use). The estimate is read from the database's row ids and its time
+   index (a few lookups, no full scan), so it is approximate. The choice is written to `rpot.json` (`"console": {"retention": {"events": N}}`) right before the new
+   console starts; a rollback restores the previous `rpot.json`.
+4. **Backup**, in `/var/backups/redpot/<time>-<manager|sensor>-<version>/` (root only, outside the install
+   directory): the database (copied with the sqlite backup API from a read-only connection while the console runs and
+   keeps storing events (downtime starts only after the backup, for the restart),
+   then checked with `quick_check`; this and every other read of the database by the updater runs in a throwaway
+   container of the installed image as the console's user, uid 10001, without network or capabilities, never as root), `rpot.json` / `conf/sensor.json`, `installer.json`, `docker-compose.yml`,
+   `firewall.sh` and the systemd unit, with each file's owner and mode in `meta.json`. Only a Community Edition
+   install is updated. Ctrl-C up to here changes nothing. During the copy and the check the installer prints a progress
+   line every 30 seconds, so a long check does not look like a hang:
+
+   ```
+   … copying the database: 1.4 GiB of 3.1 GiB, 1 min elapsed (≈ 2 min expected)
+   … copy done in 2 min; now checking it (PRAGMA quick_check, ≈ 25 min)
+   … checking the copy: 12 min of ≈ 25 min (limit for copy + check 1 h 59 min); the console keeps running
+   ```
+5. It gets the new image the normal way (verified download, or a local build).
+6. Manager: new compose file, `firewall.sh` (with the gap-free rule swap) and unit; the rules are applied, the service
+   restarts, then the console must answer within 90 s and the decoys must pass the self-test. Sensor: the image tag
+   in its compose file changes and the service restarts; its relay and decoy must be running. Signals (Ctrl-C, a
+   dropped SSH session) are ignored during this part.
+7. **On any failure** (also an unexpected error or a dropped SSH session) the previous files are restored with their
    owners and modes and the service restarts with the previous image and firewall rules; "ROLLED BACK" is printed
    only once the console (manager) or the relay and decoy (sensor) run again. Otherwise the output lists what is wrong
    and where the backup is. If an update is cut off (power loss, `kill -9`), the next `sudo ./install.sh update`
    offers to roll it back first (default no; unattended: `--yes --resume-rollback`). It refuses if the files were
    changed after the cut-off update. Until then `add-decoy`, `remove-decoy` and `set-access` refuse to run.
 
-`sudo ./install.sh uninstall` removes the update backups of that install (`--keep-data` keeps them). Delete a
-backup directory under `/var/backups/redpot/` and the previous image (`sudo docker image rm rpot:1.0.0`) when you no longer need them.
+   **What a failed attempt leaves on disk.** If the update stops *before* it changed anything (the backup was
+   refused, ran out of time or failed its check, the image download failed, or you pressed Ctrl-C during the copy),
+   the installer removes the backup directories this attempt created and says so ("Removed the backup this attempt
+   created … nothing of the install was changed, so it is not needed"). Your install and its database are exactly as
+   before, so that backup would only be a second copy, and on the same disk it would take the space the next
+   attempt needs. Only the directories this run created are removed, never an earlier backup. If the update had
+   already changed the install and was **rolled back**, the backup is **kept**: its database copy is the only way back
+   to the database as it was before the update. The message then lists what is left, where and how big, and the
+   command to remove it once the previous version runs as expected, for example:
+
+   ```
+   Left on disk: /var/backups/redpot/20261208T114500-manager-1.0.1 3.1 GiB. Keep it until 1.0.1 runs as expected (the database copy is the only way back to the pre-update database, see the manual full rollback in docs/INSTALL.md; not removed automatically); then remove it with: sudo rm -rf /var/backups/redpot/20261208T114500-manager-1.0.1
+   ```
+
+   A backup directory without `meta.json` comes from an attempt that never finished its backup (killed, or an older
+   installer). It cannot be used for a rollback. The next `update` lists such directories with their size and the
+   `sudo rm -rf …` command, and does not remove them itself.
+8. **After a successful update from 1.0.0 / 1.0.1** the installer prints how long the background work takes, how to
+   follow it, and the retention now in effect, for example (a 4-week database of 3.4 GB):
+
+   ```
+   The console is indexing and rebuilding its map history in the background: ~9.9M events, about 42 min (up to 1 h 51 min while the server is busy). Ingest and the first pages work meanwhile; maps and counters for older ranges fill in as it proceeds. Progress: the banner in the web UI (how far back it is complete, time left) or every 5 min in the console log: sudo docker compose -p redpot logs console | grep 'history rebuild'
+   Retention: events 30 d, alert records 90 d, incidents / hosts 365 d (change events: sudo ./install.sh retention --events-days N). Events older than 30 days are deleted in the background, starting about 5 min after the console started.
+   ```
+
+**How long it takes (lab reference).** A manager with a 4-week database (9.8 million events, 3.1 GiB) on a VM with
+4.4 GB of memory: the whole `update` took 8.5 minutes. The database copy took about 90 seconds and its check about
+6 minutes (the printed estimates were longer). The web UI was down for 35 seconds during the restart, and the first
+clean-up started about 5 minutes after the new console started.
+
+**Background work after the update.** 1.0.2 does not copy or rewrite your events. It adds tables and indexes, then
+fills the hourly summaries that the dashboard and the maps read. The console answers and stores new events while this
+runs. Until it is done the console shows "Map and counter history is being rebuilt in the background (complete back
+to …). About N events left, about M min to go.": maps and counters for older ranges fill in as the rebuild proceeds.
+The rebuild reads every event that is kept after the update once. The installer's estimate uses the number of
+stored events (minus those the first clean-up deletes), or the database size at about 340 bytes per event, and a
+planning rate of about 4,000 events per second, so it errs on the long side. Lab reference (a VM with 4.4 GB of
+memory, a 4-week database with 9.8 million events, no other load): the installer estimated about 42 minutes and the
+rebuild finished 27 minutes after the console started. Plan for up to about 45 minutes for a database of that size;
+a server that is busy with other work at the same time can take two to three times longer. The time left in the banner and in the console log
+(`history rebuild: about N events left, about M min to go`, every 5 minutes, and `history rebuild: complete` at the
+end) is measured on your server over the last two minutes. The console spends at most about 10 seconds on new
+indexes before it answers. On a large database (more than a million incidents, hosts or alert records, or a slow
+disk), the remaining indexes are built a few minutes after the start ("The incident list is being indexed"); until
+then incident and host lists may be partial. Each index build holds the database for at most about 45 seconds (a
+longer one is stopped cleanly, nothing half-built, and tried again 6 hours later); decoys keep the events of that
+moment in memory and send them right after.
+
+#### The backup does not fit: `--backup-dir`
+
+```bash
+sudo ./install.sh update --backup-dir /mnt/backup
+```
+
+The database copy goes to `/mnt/backup/redpot-update-<time>-manager-<version>/rpot.db` (a new directory, mode 0700;
+the file is mode 0600). The configuration backup stays in `/var/backups/redpot/`. Because root writes there, the path
+must be:
+
+- absolute and normalised, not `/`, and not under a system path (`/etc`, `/usr`, `/tmp`, `/var/tmp`, `/run`, `/dev`,
+  `/proc`, `/sys`, `/boot`, …), Docker's data (`/var/lib/docker`, `/var/lib/containerd`), `/var/backups/redpot` or the
+  install directory;
+- an existing directory, with no symlink anywhere in the path;
+- owned by root and not writable by group or others, and the same for every directory above it up to `/`;
+- on a local file system (ext2/3/4, xfs, btrfs, zfs). tmpfs, NFS, CIFS, FUSE and overlay file systems are refused.
+
+The path is checked again right before the copy is written. Keep the copy until you are sure you will not need to go
+back. `uninstall` does not remove copies made with `--backup-dir` (it prints where they are).
+
+#### Last resort: `--no-db-backup`
+
+```bash
+sudo ./install.sh update --no-db-backup
+```
+
+This skips **only** the database copy. The configuration backup and the automatic rollback of image, configuration,
+unit and firewall stay. Know what you give up: if 1.0.2 damages the database, there is no copy to go back to. An
+automatic rollback brings the previous version back, and it runs on the database as 1.0.2 left it. The manual full
+database rollback (below) is **not** possible.
+
+- It works only on a terminal. You must type exactly `UPDATE WITHOUT DATABASE BACKUP` when asked. `--yes`, an
+  environment variable or piped input never replace this; without a terminal the update refuses with
+  "--no-db-backup needs an interactive confirmation".
+- Any other answer stops the update before anything changes.
+- The database disk still needs room for the growth and the reserve (see the table above). If that is short too, the
+  update refuses; this option does not override it.
+- If a backup would fit, the installer says so ("A backup would fit (need …, free …)") before you confirm.
+- The choice is recorded: `"db_backup": false` in the backup's `meta.json` and in the update marker, a warning in the
+  final summary, and a line `Last update: without database backup (<time>)` in `INSTALL-INFO.txt`.
+- `--backup-dir` and `--no-db-backup` cannot be combined, and neither is accepted on a remote sensor (a sensor has no
+  database).
+
+#### Rollback
+
+- **Automatic** (the new version did not pass the health check): the previous image, configuration, unit and
+  firewall come back. The database stays as 1.0.2 left it: 1.0.2 only added tables, one column and indexes, and
+  1.0.0 / 1.0.1 run normally on it. If you update to 1.0.2 again later, it fills in the summaries for the events the
+  older version stored in between.
+- **Full database rollback (manual).** Use it only if the previous version does not work on the migrated database,
+  and only if the update made a database copy. Every event, incident and status change since the update is lost.
+  The example assumes the automatic rollback already brought the previous version back:
+
+  ```bash
+  B=/var/backups/redpot/<time>-manager-<version>     # printed by the update ("Backup of the previous version: …")
+  sudo grep db_copy "$B/meta.json"                   # where the database copy is (in $B, or under --backup-dir)
+  V=$(sudo docker volume inspect -f '{{.Mountpoint}}' redpot_console-data)
+  sudo systemctl stop redpot
+  sudo cp "$B/rpot.db" "$V/rpot.db.restore"          # or the db_copy path from meta.json
+  sudo chown 10001:10001 "$V/rpot.db.restore" && sudo chmod 0600 "$V/rpot.db.restore"
+  sudo rm -f "$V/rpot.db-wal" "$V/rpot.db-shm"
+  sudo mv "$V/rpot.db.restore" "$V/rpot.db"
+  sudo systemctl start redpot
+  ```
+
+  If the update succeeded and you want the previous version back anyway, first restore every file listed in the
+  backup's `meta.json` to its `path` with its `uid`, `gid` and `mode` (the previous image is still on the host), run
+  `sudo systemctl daemon-reload`, then replace the database as above.
+
+  > **Changed credentials since the update?** The backup has no copy of the manager certificate (`tls/`) or of the
+  > decoy key files (`sensors/*/sensor.json`), but its `rpot.json` holds the admin token and the decoy key hashes from
+  > before the update. If you ran `reset-token`, `add-decoy` or `remove-decoy` after the update, restoring that
+  > `rpot.json` brings the old (possibly leaked) admin token back and decoys whose keys changed stop reporting: copy
+  > `console.admin_token` and each decoy's `key_sha256` from the current `rpot.json` into the restored one first, or
+  > run `sudo ./install.sh reset-token` and repeat those decoy changes after the rollback. The database copy also
+  > brings back remote sensors you revoked after the update; revoke them again (*Deception → Revoke*).
+
+`sudo ./install.sh uninstall` removes the update backups of that install in `/var/backups/redpot` (`--keep-data` keeps
+them). Delete a backup directory and the previous images (the update prints the exact
+`sudo docker image rm rpot:<old> ghcr.io/redsidesecurity/red-pot:<old>` line) when you no longer need them.
 
 ## 10. Uninstall
 
 ```bash
 sudo ./install.sh uninstall                 # asks for confirmation
 sudo ./install.sh uninstall --keep-data     # keep database, logs and config
-sudo ./install.sh uninstall --purge-image   # also delete the Docker image
+sudo ./install.sh uninstall --purge-image   # also delete the Docker image (rpot:<version> and ghcr.io/redsidesecurity/red-pot:<version>)
 ```
 
 This stops and removes the containers, networks, systemd unit, login banner and firewall rules (decoy-interface policy,
@@ -506,7 +751,14 @@ Docker itself stays installed.
 | The web UI does not open | Your address is not in the web UI allow-list, or you use an address that is not on the management interface. Check *Admin access* in `INSTALL-INFO.txt`; change the list with `sudo ./install.sh set-access` (from an SSH session on the manager). |
 | A remote sensor is offline after a reboot (L4 "stopped reporting") | Its address changed (DHCP) and the manager's sensor-API allow-list refuses the new one. On the manager: `sudo ./install.sh set-access --yes --allow-sensor <new address or subnet>`; better, give the sensor a static address or a DHCP reservation (§5). |
 | "already contains an installation" when adding a decoy | Use `sudo ./install.sh add-decoy`. A reinstall (`--force`) creates a new persona and baits. |
-| "this install was made by an older ReD-Pot" | Installs before 1.0.0 cannot be updated in place: `sudo ./install.sh uninstall`, then install again. 1.0.0 → 1.0.1: `sudo ./install.sh update`. |
+| "this install was made by an older ReD-Pot" | Installs before 1.0.0 cannot be updated in place: `sudo ./install.sh uninstall`, then install again. 1.0.0 or 1.0.1 → 1.0.2: `sudo ./install.sh update`. |
+| update: "not enough free space for a safe update" | The database copy would not fit next to the database. Nothing was changed. Put the copy on another disk (`--backup-dir PATH`), free space, or as a last resort use `--no-db-backup` (see *Upgrading*). |
+| update: "--no-db-backup needs an interactive confirmation" | The option needs the typed phrase on a terminal; `--yes` and piped input do not count. Run it in an SSH session, or use `--backup-dir`. |
+| Banner "Map and counter history is being rebuilt" / "The incident list is being indexed" after an update | Background work of 1.0.2 on the existing database. It ends by itself; the update output gave an estimate. New events are stored meanwhile. |
+| Banner "Manager busy, retrying" | Too many heavy requests at the same time (more than 2 per browser address or 6 in total). The panel keeps its data and retries. Close extra console tabs. |
+| Banner "Retention is paused" and an L4 manager incident | The system clock moved much further than the time that really passed (a clock jump), so the clean-up deleted nothing. It stays paused until you resume it. Check the time (`timedatectl`), then `sudo ./install.sh retention --resume`. |
+| Banner "Low disk space" or "Disk almost full" | The manager's data disk is low; see [ADMIN.md](ADMIN.md#low-disk-protection). Free space on the manager (old update backups in `/var/backups/redpot`, unused images). |
+| The database file did not get smaller after a retention change | Expected. Deleted rows leave free pages inside `rpot.db`, which SQLite reuses for new data; the file itself does not shrink. |
 | Sensor: "presents a different certificate" | The join string belongs to another manager, or the manager was reinstalled. Create a new join command on the right manager. |
 | Sensor: "enrollment refused: decoy limit reached" | The manager has no free slot. Free one (see above) and create a new join command. |
 | `apt` errors during install | The installer repairs interrupted `dpkg` runs and ignores broken third-party repositories. If it still fails, run `sudo apt-get -f install` and start again. |
@@ -527,7 +779,7 @@ You can try everything on one Linux machine (a lab VM, not a production server) 
 simulated workstations attack them as containers. `tests/lab_scenarios.sh` does all of it:
 
 ```bash
-sudo docker build -t rpot:1.0.1 .
+sudo docker build -t rpot:1.0.2 .
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt     # rpotctl needs the Python packages
 sudo env PATH="$PWD/.venv/bin:$PATH" tests/lab_scenarios.sh all       # setup + attack; run as root (files go to uid 10001)
 # UI: https://127.0.0.1:8740  (admin token: console.admin_token in ./lab/rpot.json)
@@ -536,7 +788,7 @@ sudo env PATH="$PWD/.venv/bin:$PATH" tests/lab_scenarios.sh all       # setup + 
 `tests/lab_scenarios.sh setup` builds the lab only (`rpotctl init --net-mode bridge` with 3 decoys, `rpotctl compose`,
 `docker compose up`), `attack` runs the simulated workstations against a running lab, `all` does both, and `down` stops
 it (`./lab` is kept). `DRY_RUN=1 tests/lab_scenarios.sh all` prints every command instead of running it. Settings come
-from the environment: `P=rpotlab IMG=rpot:1.0.1 DIR=./lab PRE=172.30.50 DOMAIN=corp.redsidesecurity.com PROFILE=it
+from the environment: `P=rpotlab IMG=rpot:1.0.2 DIR=./lab PRE=172.30.50 DOMAIN=corp.redsidesecurity.com PROFILE=it
 FS_NAME=FS01 DC_NAME=DC01 WEB_NAME=WEB01`.
 
 The simulated workstations: an allowlisted scanner (recorded, no incident), a stray touch (L1), an HR user opening a
@@ -546,11 +798,11 @@ share by mistake (L3), SSH password spraying (L3), the full breadcrumb chain FS0
 Internet attackers with real public source IPs from 12 countries (for the world map), against the running lab:
 
 ```bash
-sudo tests/internet_sim.sh rpotlab rpot:1.0.1 ./lab        # DRY_RUN=1 prints the commands
+sudo tests/internet_sim.sh rpotlab rpot:1.0.2 ./lab        # DRY_RUN=1 prints the commands
 ```
 
 Without Python packages on the host, run the CLI from the image instead:
-`docker run --rm --user 0 -v $PWD/lab:/d rpot:1.0.1 ctl init -d /d --net-mode bridge …` (the same for `ctl compose`,
+`docker run --rm --user 0 -v $PWD/lab:/d rpot:1.0.2 ctl init -d /d --net-mode bridge …` (the same for `ctl compose`,
 `ctl geoip`). A lab is limited to 3 decoys like any other install; `rpotctl add-sensor` refuses a 4th.
 
 Run the test suite with `python3 -m unittest discover -s tests` (needs the packages from `requirements.txt` plus

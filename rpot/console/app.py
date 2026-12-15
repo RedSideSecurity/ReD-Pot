@@ -17,20 +17,38 @@ import time
 from collections import defaultdict, deque
 
 from flask import Flask, Response, jsonify, request, send_from_directory, abort, make_response, redirect
+from flask.json.provider import DefaultJSONProvider
 
 from rpot import VERSION
 from rpot.common.config import load_config
 from rpot.common.edition import EDITION, MAX_DECOYS, LimitError, limit_message
-from rpot.common.events import now_iso
-from rpot.common.iputil import ip_obj, norm_ip
+from rpot.common.events import clean, now_iso
+from rpot.common.iputil import ip_obj, norm_ip, strict_ip
+from rpot.common.jsonsafe import NonFinite, dumps_safe, loads_strict
 from rpot.console import export as X
+from rpot.console import bodylimit as BL
+from rpot.console.dbconn import Busy
+from rpot.console.paging import BadCursor, as_dict
+from rpot.console.reads import EV_LIMIT, EV_LIMIT_MAX, HOSTS_PAGE, INC_LIMIT, V1_LIMIT_MAX, EvFilter
 from rpot.console.engine import Engine, iso
 from rpot.console.fleet import Fleet
+from rpot.console.memo import splice
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
 COOKIE = "rpot_ui"          # admin session (12 h)
 WALL_COOKIE = "rpot_wall"   # read-only big-screen session (console.wall_days, default 7) — separate from the admin login
+
+
+class SafeJSON(DefaultJSONProvider):
+    """Pentest re-test R-4: every JSON answer is standard JSON. A NaN / Infinity (a row stored before 1.0.2) is sent
+    as its text instead of a bare NaN token that makes the browser's JSON.parse fail for the whole page."""
+
+    def dumps(self, obj, **kwargs):
+        kwargs.setdefault("default", self.default)
+        kwargs.setdefault("ensure_ascii", self.ensure_ascii)
+        kwargs.setdefault("sort_keys", self.sort_keys)
+        return dumps_safe(obj, **kwargs)
 
 
 _CLOCK = {"t": 0, "v": None}
@@ -66,7 +84,12 @@ def server_header(cfg):
 
 def create_app(cfg, db_path, geo_dir=None, log_dir=None):
     app = Flask(__name__, static_folder=None)
-    app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+    app.json = SafeJSON(app)
+    # pentest P-3: the UI has no upload; bodies are small JSON / one form field. Checked on Content-Length before
+    # any parsing (ui_body_limit), enforced again while reading (Werkzeug) and by cheroot (serve_tls).
+    app.config["MAX_CONTENT_LENGTH"] = BL.UI_MAX
+    app.config["MAX_FORM_PARTS"] = BL.FORM_PARTS
+    app.config["MAX_FORM_MEMORY_SIZE"] = BL.FORM_MEMORY
     admin_token = cfg["console"]["admin_token"]
     secret = hashlib.sha256(("rpot-ui:" + admin_token).encode()).digest()
     # wall sessions: signed with the WALL token too → a new wall link (reset-token --wall) logs out every
@@ -170,6 +193,15 @@ def create_app(cfg, db_path, geo_dir=None, log_dir=None):
             if any(a in n for n in deny):
                 abort(403)
 
+    @app.before_request
+    def ui_body_limit():
+        """Pentest P-3: a body over its route's cap is refused on its Content-Length, before anything reads it."""
+        cap = BL.LOGIN_MAX if request.path == "/login" else BL.UI_MAX
+        request.max_content_length = cap             # also bounds a chunked body while it is read
+        n = BL.content_length(request.environ)
+        if n is not None and (n < 0 or n > cap):
+            return jsonify(error="payload too large"), 413
+
     fails = defaultdict(deque)   # key -> timestamps (brute-force / abuse protection; console may be public)
     flock = threading.Lock()
 
@@ -207,6 +239,10 @@ def create_app(cfg, db_path, geo_dir=None, log_dir=None):
                                                     "form-action 'self'; base-uri 'none'; object-src 'none'")
         return r
 
+    @app.teardown_request
+    def release_reader(_exc):
+        eng.db.release()        # RC-79: this worker's SQLite page cache goes back when its request ends
+
     # ---------------------------------------------------------------- canary beacons
     @app.get("/c/<path:tok>")
     def canary(tok):
@@ -239,6 +275,8 @@ def create_app(cfg, db_path, geo_dir=None, log_dir=None):
         ip = request.remote_addr or "?"
         if throttled("login:" + ip):
             return redirect("/?locked=1"), 302
+        # P-3: the body is at most LOGIN_MAX bytes here (ui_body_limit), so the form parse is small and cheap
+        request.max_form_parts = 4
         tok = (request.form.get("token") or "").strip()[:200]
         if not same(tok, admin_token):
             throttled("login:" + ip, count=True)
@@ -318,16 +356,85 @@ def create_app(cfg, db_path, geo_dir=None, log_dir=None):
         except ValueError:
             return default
 
+    @app.errorhandler(Busy)
+    def busy(_e):
+        """ReadSlots (CE 1.0.2): too many heavy reads from this address or overall. Fixed text, no detail."""
+        r = jsonify(error="busy")
+        r.status_code = 429
+        r.headers["Retry-After"] = "2"
+        return r
+
+    @app.errorhandler(BadCursor)
+    def bad_cursor(_e):
+        return jsonify(error="bad_cursor"), 400
+
+    def slot():
+        """A heavy read (pages, drawers, map memo misses): ReadSlots per client address (Busy -> 429)."""
+        return eng.slots.acquire(request.remote_addr)
+
+    def cursor_arg():
+        c = request.args.get("cursor")
+        if c is None or c == "":
+            return None
+        if len(c) > 64:                          # before any decoding
+            raise BadCursor("bad cursor")
+        return c
+
+    def v1():
+        """?v=1: the 1.0.1 list shape for one release (same budget, at most V1_LIMIT_MAX rows)."""
+        return request.args.get("v") == "1"
+
+    def paged(p):
+        return jsonify(p.rows) if v1() else jsonify(as_dict(p))
+
+    def slotted(fn):
+        def run():
+            with slot():
+                return fn()
+        return run
+
+    def released(fn):
+        """RC-79: a background map job (memo worker thread, no request) gives its SQLite page cache back when done."""
+        def run():
+            try:
+                return fn()
+            finally:
+                eng.db.release()
+        return run
+
     # ---------------------------------------------------------------- dashboard API
     @app.get("/api/summary")
     def api_summary():
         need_ui(wall=True)
-        d = eng.summary(num("hours", 24, 0.25, 24 * 90))
+        h = map_hours()
+        d = eng.memo(("summary", h), lambda: eng.summary_counts(h), eng.summary_ttl(h))   # RC-64: 60 s above 24 h
+        d.update(eng.memo(("summary_live",), eng.summary_live))    # 5 s: it carries the decoy offline state
         # server clock: the UI computes "ago" against it and warns when browser and server disagree (> 2 min)
         d.update(company=cfg["company"]["name"], domain=cfg["company"]["domain"], version=VERSION, edition=EDITION, now=now_iso(),
                  server_time=round(time.time(), 3), clock_synced=clock_synced())
+        st = eng.storage()
+        d["disk"] = dict(d.get("disk") or {}, state=eng.disk.state())    # low-disk state: always fresh, wall too
+        pol = eng.retention
+        d["retention"] = {"events": pol.events, "alerts": pol.alerts, "incidents": pol.incidents}
+        ps = eng.purge_state()
+        d["purge"] = {"backlog": ps["backlog"], "paused": ps["paused"]}
+        rb = dict(d.get("rebuilding") or {})
+        rb.setdefault("indexes_pending", list(eng.walk.pending))
+        prog = getattr(eng.walk, "progress", None)
+        prog = prog() if callable(prog) else None
+        if isinstance(prog, dict):         # RC-65: events left + time left of the map history rebuild
+            rb.update(events_left=prog.get("events_left"), eta_s=prog.get("eta_s"))
+        d["rebuilding"] = rb
         if ui_role() != "admin":                 # kiosk wall: counters only, no decoy names
             d["sensors_offline"] = len(d.get("sensors_offline") or [])
+            d.pop("version", None)               # F3: the version is shown to the admin only (not on a wall screen)
+            if isinstance(d.get("disk"), dict):  # the wall keeps the state only, never sizes
+                d["disk"] = {k: v for k, v in d["disk"].items() if k == "state"}
+        else:
+            if "db" in st:
+                d["db"] = dict(st["db"])
+            if "disk" in st:
+                d["disk"] = dict(d.get("disk") or {}, **st["disk"])
         return jsonify(d)
 
     MAP_HOURS = (0.25, 1, 24, 168, 720, 24 * 90)   # the UI's range presets (+ the 90-day API maximum)
@@ -338,32 +445,51 @@ def create_app(cfg, db_path, geo_dir=None, log_dir=None):
         h = num("hours", 24, 0.25, 24 * 90)
         return next(p for p in MAP_HOURS if p >= h)
 
+    def map_json(raw, head):
+        """A cached map answer (JSON text without "now") with the current server time and `head` in front."""
+        return Response(splice(raw, dict({"now": now_iso()}, **head)), mimetype="application/json")
+
     @app.get("/api/graph")
     def api_graph():
         need_ui()
         args = (map_hours(), int(num("min_level", 1, 0, 5)),
                 "all" if request.args.get("scope") == "all" else "internal")
-        return jsonify(eng.memo(("graph",) + args, lambda: eng.graph(*args)))
+        raw, meta = eng.memos.get_raw(("graph",) + args, slotted(lambda: eng.graph(*args)), eng.map_ttl(args[0]))
+        return map_json(raw, {"as_of": meta["as_of"]})
 
     @app.get("/api/worldmap")
     def api_worldmap():
+        """RC-64 / D-258: the range part of a 7 d / 30 d map is refreshed by the background worker and served up to
+        Engine.map_stale(hours) s old (`as_of`, `stale`; `pending` while the first one is computed). The live feed
+        and the decoys are recomputed for every request (MEMO_TTL)."""
         need_ui(wall=True)
         args = (map_hours(), int(num("min_level", 1, 0, 5)))
-        d = eng.memo(("worldmap",) + args, lambda: eng.worldmap(*args))
+        key, ttl, stale = ("worldmap",) + args, eng.map_ttl(args[0]), eng.map_stale(args[0])
+        if stale:
+            raw, meta = eng.memos.get_raw(key, released(lambda: eng.worldmap_map(*args)), ttl, stale=stale, wait=eng.MAP_WAIT,
+                                          placeholder=lambda: eng.worldmap_pending(*args))
+        else:
+            raw, meta = eng.memos.get_raw(key, slotted(lambda: eng.worldmap_map(*args)), ttl)
+        live = eng.memo(("worldmap_live",) + args, slotted(lambda: eng.worldmap_live(*args)))
         if ui_role() != "admin":                 # kiosk wall: decoy names + positions, never their addresses
-            d["sensors"] = [{k: v for k, v in x.items() if k not in ("ip", "geo_ip")} for x in d.get("sensors") or []]
-        return jsonify(d)
+            live["sensors"] = [{k: v for k, v in x.items() if k not in ("ip", "geo_ip")} for x in live.get("sensors") or []]
+        return map_json(raw, dict(meta, **live))
 
     @app.get("/api/incidents")
     def api_incidents():
         need_ui()
-        return jsonify(eng.incidents(num("hours", 24 * 7, 1, 24 * 365), int(num("min_level", 1, 0, 5)),
-                                     request.args.get("status") or None))
+        lim = int(num("limit", INC_LIMIT, 1, V1_LIMIT_MAX if v1() else INC_LIMIT))
+        with slot():
+            p = eng.incidents_page(num("hours", 24 * 7, 1, 24 * 365), int(num("min_level", 1, 0, 5)),
+                                   (request.args.get("status") or None), cursor_arg(), lim,
+                                   limit_max=V1_LIMIT_MAX if v1() else None)
+        return paged(p)
 
     @app.get("/api/incident/<int:iid>")
     def api_incident(iid):
         need_ui()
-        d = eng.incident(iid)
+        with slot():
+            d = eng.incident(iid)
         return jsonify(d) if d else (jsonify(error="not found"), 404)
 
     @app.post("/api/incident/<int:iid>/status")
@@ -381,18 +507,30 @@ def create_app(cfg, db_path, geo_dir=None, log_dir=None):
     @app.get("/api/events")
     def api_events():
         need_ui()
-        return jsonify(eng.events(hours=num("hours", 24, 0.25, 24 * 90), min_level=int(num("min_level", 0, 0, 5)),
-                                  limit=int(num("limit", 300, 1, 2000)), src=request.args.get("src") or None))
+        inc = request.args.get("incident")
+        if inc is not None and not (inc.isascii() and inc.isdigit() and len(inc) <= 15):
+            return jsonify(error="bad request"), 400
+        f = EvFilter(hours=num("hours", 24, 0.25, 24 * 90), min_level=int(num("min_level", 0, 0, 5)),
+                     src=(request.args.get("src") or None), incident=int(inc) if inc is not None else None,
+                     sensor=(request.args.get("sensor") or None))
+        lim = int(num("limit", EV_LIMIT, 1, EV_LIMIT_MAX))
+        with slot():
+            p = eng.events_page(f, cursor_arg(), lim)
+        return paged(p)
 
     @app.get("/api/hosts")
     def api_hosts():
         need_ui()
-        return jsonify(eng.hosts(num("hours", 24 * 7, 1, 24 * 365)))
+        lim = int(num("limit", HOSTS_PAGE, 1, V1_LIMIT_MAX)) if v1() else HOSTS_PAGE
+        with slot():
+            p = eng.hosts_page(num("hours", 24 * 7, 1, 24 * 365), cursor_arg(), lim)
+        return paged(p)
 
     @app.get("/api/host/<ip>")
     def api_host(ip):
         need_ui()
-        d = eng.host(ip)
+        with slot():
+            d = eng.host(ip)
         return jsonify(d) if d else (jsonify(error="not found"), 404)
 
     @app.get("/api/sensors")
@@ -439,8 +577,8 @@ def create_app(cfg, db_path, geo_dir=None, log_dir=None):
         try:
             conn = held["conn"] = X.open_snapshot(eng.db_path)
             rng = X.day_range(d1, d2)
-            st = X.stats(conn, rng)
             cap = X.MAX_BYTES
+            st = X.stats(conn, rng, limit=cap)     # P-5: an over-size range stops reading once it is past the cap
             if st["bytes"] > cap:
                 return out(jsonify(error="export too large; narrow the date range", incidents=st["incidents"],
                                    alerts=st["alerts"], bytes=st["bytes"], max_bytes=cap), 413)
@@ -530,26 +668,76 @@ def create_sensor_app(eng):
     `Authorization: Bearer NAME:SECRET`; events are force-stamped with the authenticated name
     so one sensor can never speak for another."""
     app = Flask("rpot-sensor-api", static_folder=None)
-    app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+    app.json = SafeJSON(app)
+    app.config["MAX_CONTENT_LENGTH"] = BL.INGEST_MAX
+    slots = BL.BodySlots()
+
+    def route_cap():
+        if request.method == "POST" and request.path == "/api/ingest":
+            return BL.INGEST_MAX
+        if request.method == "POST" and request.path == "/api/enroll":
+            return BL.ENROLL_MAX
+        return BL.SENSOR_OTHER_MAX
 
     @app.before_request
-    def gunzip():
-        """Sensors gzip event batches; decompress with a hard cap (no zip bombs)."""
-        if request.headers.get("Content-Encoding", "").lower() != "gzip":
-            return None
-        import zlib
-        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        try:
-            out = d.decompress(request.get_data(cache=False), 32 * 1024 * 1024 + 1)
-        except zlib.error:
-            return jsonify(error="bad gzip"), 400
-        if len(out) > 32 * 1024 * 1024 or d.unconsumed_tail:
+    def body_limit():
+        """Pentest P-2: nothing is read, inflated or parsed here. A body over its route's cap is refused on its
+        Content-Length (413) before authentication; bodies are read later, by the route, after its own checks."""
+        cap = route_cap()
+        request.max_content_length = cap
+        n = BL.content_length(request.environ)
+        if n is not None and (n < 0 or n > cap):
             return jsonify(error="payload too large"), 413
-        request._cached_data = out
-        return None
+        try:
+            BL.encoding(request.environ)
+        except BL.BadBody as e:
+            return jsonify(error=str(e)), e.status
+
+    def json_body(cap, hold=None):
+        """The route's JSON body (dict/list/...) or None when it is not JSON. Streamed, gzip inflated with a hard
+        cap (BL.read_body); raises BL.TooLarge / BL.BadBody / BL.NoSlot (mapped to 413 / 400 / 503 below)."""
+        raw = BL.read_body(request.stream, cap, BL.encoding(request.environ) == "gzip",
+                           BL.content_length(request.environ), hold.grow if hold is not None else None)
+        try:        # R-4: NaN / Infinity / 1e999 are not JSON; NonFinite propagates (the route answers 400 + log line)
+            return loads_strict(raw) if raw else None
+        except NonFinite:
+            raise
+        except (ValueError, RecursionError):
+            return None
+
+    @app.errorhandler(BL.TooLarge)
+    def too_large(_e):
+        return jsonify(error="payload too large"), 413
+
+    @app.errorhandler(BL.BadBody)
+    def bad_body(e):
+        return jsonify(error=str(e)), e.status
+
+    @app.errorhandler(BL.NoSlot)
+    def no_slot(_e):
+        r = jsonify(error="busy")
+        r.status_code = 503
+        r.headers["Retry-After"] = "2"
+        return r
+
     tries = defaultdict(deque)
     lock = threading.Lock()
     over_logged = set()       # over-limit decoy names already logged (bounded)
+    bad_logged = {}           # R-4: decoy name -> monotonic time of its last "invalid event" log line (bounded)
+
+    def log_invalid(name, what):
+        """At most one line per decoy per minute: a decoy key holder must not be able to flood the console log."""
+        now = time.monotonic()
+        with lock:
+            if now - bad_logged.get(name, -1e9) < 60:
+                return
+            if len(bad_logged) >= 1000:
+                for k in [k for k, t in bad_logged.items() if now - t >= 60]:
+                    del bad_logged[k]
+                if len(bad_logged) >= 1000:
+                    return
+            bad_logged[name] = now
+        print(f"[ReD-Pot manager] decoy {name}: {what} (further lines for this decoy muted for 60 s)", flush=True)
 
     def who():
         h = request.headers.get("Authorization", "")
@@ -573,6 +761,10 @@ def create_sensor_app(eng):
         r.headers["Cache-Control"] = "no-store"
         return r
 
+    @app.teardown_request
+    def release_reader(_exc):
+        eng.db.release()        # RC-79: as on the UI port (every ingest request reads the fleet table)
+
     @app.post("/api/enroll")
     def enroll():
         ip = request.remote_addr or "?"
@@ -587,7 +779,10 @@ def create_sensor_app(eng):
             if len(tries) > 20000:
                 for k in [k for k, v in tries.items() if not v]:
                     del tries[k]
-        b = request.get_json(silent=True)
+        try:
+            b = json_body(BL.ENROLL_MAX)  # the token is inside the body: tiny cap, read only after the rate limit
+        except NonFinite:                 # R-4: not JSON
+            b = None
         if not isinstance(b, dict) or not isinstance(b.get("token", ""), str):
             return jsonify(error="bad request"), 400
         raw = b.get("info") if isinstance(b.get("info"), dict) else {}
@@ -607,17 +802,55 @@ def create_sensor_app(eng):
     @app.post("/api/ingest")
     def ingest():
         name = who()
-        body = request.get_json(silent=True)
-        if not isinstance(body, dict) or not isinstance(body.get("events", []), list):
-            return jsonify(error="bad request"), 400
-        evs = []
-        for e in body.get("events", [])[:5000]:
-            if isinstance(e, dict):
-                e["sensor"] = name
-                evs.append(e)
+        if eng.disk.state() == "stop":  # RC-70 hard floor: nothing is written; the decoy retries, then logs locally (D-9)
+            return jsonify(error="manager disk full", disk="stop"), 503
+        with slots.hold() as hold:        # P-2: authenticated first; a big body holds one of BL.BIG_SLOTS
+            try:
+                body = json_body(BL.INGEST_MAX, hold)
+            except NonFinite:             # R-4: not JSON (RFC 8259); a real decoy never sends it (clean() drops it)
+                log_invalid(name, "batch refused: it holds NaN / Infinity (not valid JSON)")
+                return jsonify(error="bad request: NaN / Infinity is not valid JSON"), 400
+            if not isinstance(body, dict) or not isinstance(body.get("events", []), list):
+                return jsonify(error="bad request"), 400
+            evs, pos, bad = [], [], []
+            for i, e in enumerate(body.get("events", [])[:5000]):
+                if isinstance(e, dict):
+                    out = intake(e, name)
+                    if out is None:
+                        bad.append(i)
+                        continue
+                    evs.append(out)
+                    pos.append(i)
+            del body
+        if bad:           # R-4: an event whose src_ip is not an address is dropped; the rest of the batch is stored
+            log_invalid(name, f"{len(bad)} event(s) refused: src_ip is not an IPv4/IPv6 address (first at index {bad[0]})")
         if evs and evs[-1].get("sensor_ip"):
             eng.fleet.note_ip(name, evs[-1]["sensor_ip"])
-        return jsonify(ok=True, stored=eng.ingest(evs), version=eng.fleet.version())
+        refused = []
+        stored = eng.committer.submit(evs, refused=refused)     # RC-63 F1: answered after the group COMMIT
+        if refused:     # RC-58: disk low2 takes only L4+ / honeytoken / decoy health; the decoy logs the rest (D-9)
+            return jsonify(ok=True, stored=stored, version=eng.fleet.version(),
+                           disk="stop" if eng.disk.state() == "stop" else "low2", refused=[pos[j] for j in refused])
+        return jsonify(ok=True, stored=stored, version=eng.fleet.version())
+
+    def intake(e, name):
+        """A decoy's event as the console stores it: the decoy's own clean() again (a modified sensor could send
+        control characters or a lone surrogate that would roll back the whole batch), `data` cleaned from its own
+        top level (the decoy's depth limit), `sensor` = the authenticated name."""
+        data = e.get("data")
+        out = clean({k: v for k, v in e.items() if k != "data"})
+        if "data" in e:
+            out["data"] = clean(data) if isinstance(data, dict) else data
+        out["sensor"] = name
+        # R-4: src_ip is null / absent (no source) or exactly one address; anything else drops the event (None)
+        if out.get("src_ip") is not None:
+            out["src_ip"] = strict_ip(out["src_ip"])
+            if out["src_ip"] is None:
+                return None
+        # sensor_ip is the decoy's own address (its config): a bad one is not stored, the event is kept
+        if out.get("sensor_ip") is not None:
+            out["sensor_ip"] = strict_ip(out["sensor_ip"])
+        return out
 
     @app.get("/api/config")
     def config():
@@ -635,7 +868,11 @@ def serve_tls(app, host, port, cert, key, name, keepalive=None):
     keepalive: idle seconds a connection may stay open (cheroot parks idle keep-alive sockets in a
     selector, so they cost no worker thread) — sensors reuse one connection for every heartbeat."""
     from cheroot import wsgi
-    srv = wsgi.Server((host, port), app, numthreads=24, server_name=name, timeout=keepalive or 10)
+    cap = app.config.get("MAX_CONTENT_LENGTH") or 0
+    srv = wsgi.Server((host, port), BL.DrainUnread(app, cap) if cap else app, numthreads=24, server_name=name,
+                      timeout=keepalive or 10)
+    srv.max_request_body_size = cap        # pentest P-2/P-3: cheroot refuses a bigger body before the app runs
+    srv.error_log = BL.QuietLog(name, srv.error_log)    # P-5: a client gone mid-answer is one line, no traceback
     if cert and key:
         from cheroot.ssl.builtin import BuiltinSSLAdapter
         srv.ssl_adapter = BuiltinSSLAdapter(cert, key)
@@ -678,6 +915,8 @@ def main(argv=None):
     proto = "http" if a.no_tls else "https"
     serve_tls(app, a.bind, a.port, cert, key, "ui")
     serve_tls(sapp, a.bind, a.sensor_port, cert, key, "sensor-api", keepalive=75)
+    from rpot.console.memtrim import Trimmer
+    Trimmer().start()           # RC-79: free heap pages go back to the OS (384 MiB container)
     print(f"[ReD-Pot manager {VERSION}] {cfg['company']['name']}: UI {proto}://{a.bind}:{a.port}  "
           f"sensor API {proto}://{a.bind}:{a.sensor_port}  fingerprint {cfg['console'].get('fingerprint', '-')}", flush=True)
     stop = threading.Event()
@@ -685,6 +924,7 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     stop.wait()
+    app.engine.shutdown()       # RC-63: waiting decoy batches committed, deferred last-seen times written
 
 
 if __name__ == "__main__":

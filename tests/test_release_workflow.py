@@ -6,6 +6,7 @@ src_hash() itself. These tests check that statically (no second hash implementat
 output) and run the workflow's own meta / notes scripts against this checkout. Text-based on purpose: PyYAML is not
 a project dependency.
 """
+import json
 import os
 import re
 import subprocess
@@ -65,7 +66,7 @@ class TestReleaseWorkflowStatic(unittest.TestCase):
     def test_no_second_hash_implementation(self):
         for needle in ("hashlib", "sha256sum", "os.walk", "SRC_PATHS", "shasum", "openssl dgst"):
             self.assertNotIn(needle, self.rel, f"release.yml must not hash the source itself ({needle})")
-        self.assertEqual(self.rel.count("inst.src_hash()"), 2)   # meta + build-context re-check
+        self.assertEqual(self.rel.count("inst.src_hash()"), 3)   # meta + build-context + image manifest re-check
 
     def test_build_args_and_tag_wired_to_meta(self):
         self.assertIn("SRC_SHA=${{ needs.meta.outputs.src_sha }}", self.rel)
@@ -135,6 +136,99 @@ class TestReleaseWorkflowScripts(unittest.TestCase):
         self.assertNotIn(f"## {R.VERSION}", m.group(2))
         p, out = _run_script(_step_script(self.rel, "notes"), {"VERSION": "9.9.9"})
         self.assertNotEqual(p.returncode, 0)
+
+
+def _index_fixture(digests=None):
+    """`docker buildx imagetools inspect --raw` of a pushed release index: two images + two attestation manifests."""
+    digests = digests or {"amd64": "sha256:" + "2" * 64, "arm64": "sha256:" + "3" * 64}
+    mans = [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": d, "size": 1,
+             "platform": {"os": "linux", "architecture": a}} for a, d in digests.items()]
+    mans += [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + c * 64, "size": 1,
+              "platform": {"os": "unknown", "architecture": "unknown"},
+              "annotations": {"vnd.docker.reference.type": "attestation-manifest"}} for c in "45"]
+    return {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": mans}
+
+
+class TestImageManifestStep(unittest.TestCase):
+    """RC-92 / P-6: dry-run of the verify job's red-pot-image.json step against a fixture index, and the installer
+    reading what it writes (the same parse_image_manifest() on both sides)."""
+    DIGEST = "sha256:" + "1" * 64
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rel = _read(WF, "release.yml")
+        cls.script = _step_script(cls.rel, "manifest")
+
+    def run_step(self, index, **env_over):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "image-index.json"), "w", encoding="utf-8") as f:
+                json.dump(index, f)
+            out = os.path.join(d, "github_output")
+            open(out, "w").close()
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_WORKSPACE": REPO, "GITHUB_OUTPUT": out,
+                   "VERSION": R.VERSION, "IMAGE": R.REGISTRY_REPO, "DIGEST": self.DIGEST, "SRC_SHA": R.src_hash(),
+                   "SOURCE_COMMIT": "c" * 40}
+            env.update(env_over)
+            p = subprocess.run([sys.executable, "-I", "-"], input=self.script, capture_output=True, text=True,
+                               cwd=d, env=env, timeout=60)
+            return p, _read(out)
+
+    def test_fixture_dry_run_round_trips_through_installer(self):
+        p, out = self.run_step(_index_fixture())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(out.startswith("manifest=") and out.endswith("\n") and out.count("\n") == 1, out)
+        m = R.parse_image_manifest(out[len("manifest="):])
+        self.assertEqual(m["digest"], self.DIGEST)
+        self.assertEqual(m["src_sha256"], R.src_hash())
+        self.assertEqual(m["platforms"], {"linux/amd64": "sha256:" + "2" * 64, "linux/arm64": "sha256:" + "3" * 64})
+        self.assertEqual((m["version"], m["image"], m["source_commit"]), (R.VERSION, R.REGISTRY_REPO, "c" * 40))
+
+    def test_installer_accepts_the_step_output_end_to_end(self):
+        """The success path: fixture → release step → installer ensure_image pulls exactly that digest."""
+        import io
+        import types
+        from contextlib import redirect_stdout
+        from unittest import mock
+        p, out = self.run_step(_index_fixture())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls, ref = [], f"{R.REGISTRY_REPO}@{self.DIGEST}"
+
+        def fake_run(cmd, check=True, capture=False, quiet=False, **kw):
+            calls.append(cmd)
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return types.SimpleNamespace(returncode=0 if cmd[-1] == ref else 1,
+                                             stdout=R.src_hash() if cmd[-1] == ref else "", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.object(R, "A", types.SimpleNamespace(dry_run=False, build=False)), \
+                mock.patch.object(R, "run", fake_run), mock.patch.object(R, "banner", lambda *a: None), \
+                mock.patch.object(R, "fetch_image_manifest", lambda *a, **k: (out[len("manifest="):], None)), \
+                redirect_stdout(io.StringIO()):
+            R.ensure_image()
+        self.assertIn(["docker", "pull", "-q", ref], calls)
+        self.assertIn(["docker", "tag", ref, R.IMAGE], calls)
+        self.assertFalse([c for c in calls if c[:2] == ["docker", "build"]])
+
+    def test_step_refuses_wrong_src_sha_missing_platform_or_bad_digest(self):
+        cases = (("src", _index_fixture(), {"SRC_SHA": "f" * 64}),
+                 ("platform", _index_fixture({"amd64": "sha256:" + "2" * 64}), {}),
+                 ("digest", _index_fixture(), {"DIGEST": "sha256:short"}),
+                 ("version", _index_fixture(), {"VERSION": "9.9.9"}))
+        for name, index, env in cases:
+            with self.subTest(name):
+                p, out = self.run_step(index, **env)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("::error::", p.stdout)
+                self.assertEqual(out, "")
+
+    def test_wiring(self):
+        self.assertIn("manifest: ${{ steps.manifest.outputs.manifest }}", self.rel)
+        self.assertIn("MANIFEST: ${{ needs.verify.outputs.manifest }}", self.rel)
+        self.assertIn('docker buildx imagetools inspect --raw "$REF@$DIGEST" > image-index.json', self.rel)
+        self.assertIn('docker pull -q "$IMAGE@$DIGEST"', self.rel)
+        self.assertRegex(self.rel, r'gh release create .*\n.*"\$\{extra\[@\]\}" red-pot-image\.json\n')
+        self.assertIn("inst.parse_image_manifest(text, version=inst.VERSION, repo=inst.REGISTRY_REPO)", self.rel)
+        self.assertEqual(R.RELEASE_MANIFEST, "red-pot-image.json")
+        self.assertRegex(self.rel, r"(?m)^    needs: \[meta, build, verify\]$")
 
 
 if __name__ == "__main__":
