@@ -151,6 +151,11 @@ class TestLineCpuBudget(Base):
     def fast(self, budget=0.3):
         sh = self.shell()
         sh.LINE_CPU = budget
+        # RC-111: these tests are about the CPU budget, so the output / expansion caps must not end a loop first. With
+        # the real caps, `x=$(for ...; do find /; done)` reaches MAX_OUT (256 KiB, ~30 finds) before 0.3 s of CPU on
+        # a fast CPU (GitHub's runner), and the line then ends by the output cap instead of "Killed".
+        sh.MAX_OUT = sh.MAX_EXPAND = 1 << 26
+        sh.MAX_WORDS = 1 << 22
         return sh
 
     def assert_killed(self, sh, out, cpu, budget):
@@ -188,6 +193,25 @@ class TestLineCpuBudget(Base):
     def test_kill_inside_command_substitution_ends_the_line(self):
         sh = self.fast()
         out = sh.run("echo before; x=$(for i in {1..256}; do find /; done); echo after")
+        self.assertEqual(out, "before\nKilled\n")
+        self.assertEqual(sh.rc, 137)
+
+    @pytest.mark.slow
+    def test_kill_inside_command_substitution_on_a_fast_cpu(self):
+        """RC-111: the same line on a CPU 10x faster than the lab (the thread clock runs at 1/10): still "Killed"."""
+        from rpot.sensor.services import fakeshell as F
+
+        class FastCpu:
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            @staticmethod
+            def thread_time():
+                return time.thread_time() / 10
+
+        sh = self.fast()
+        with mock.patch.object(F, "time", FastCpu()):
+            out = sh.run("echo before; x=$(for i in {1..256}; do find /; done); echo after")
         self.assertEqual(out, "before\nKilled\n")
         self.assertEqual(sh.rc, 137)
 

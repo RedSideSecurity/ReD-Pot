@@ -2487,13 +2487,14 @@ class TestUpdateBackupAndRollback(unittest.TestCase):
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def local_db_helper(self, image, code, args, timeout, out_dir=None, memory="256m", heartbeat=None):
-        """The helper container's child code run directly as the test user, container paths mapped to the fixture."""
+        """The helper container's child code run locally, container paths mapped to the fixture: as the test user, or
+        as root like the container (dropped to uid 10001; RC-111: CI runs the suite with sudo)."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import helper_standin as HS
         self.r.helper_argv(image, "t", code, args, out_dir, memory)
-        a = [self.db if x == self.r.HELPER_DB else (out_dir + x[len(self.r.HELPER_OUT):]
-                                                   if out_dir and x.startswith(self.r.HELPER_OUT + "/") else x)
-             for x in args]
-        return subprocess.run([sys.executable, "-I", "-c", self.r._CHILD_PRELUDE + code, *a], capture_output=True,
-                              text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return HS.run_child(self.r, code, args, timeout, self.db, self.td.name, out_dir, streaming=False)
 
     def patches(self):
         m = self.mock

@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import redpot_install as R  # noqa: E402
 from rpot.common import config as C  # noqa: E402
 from rpot.common import floodgate as FG  # noqa: E402
+import helper_standin as HS  # noqa: E402
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 INSTALLER = os.path.join(REPO, "installer", "redpot_install.py")
@@ -61,14 +62,13 @@ ROOT_HOST = os.geteuid() == 0 or os.getegid() == 0
 IMG = "rpot:1.0.1"
 
 
-def local_helper(db):
-    """db_helper stand-in for tests: the same child code (prelude included), run directly as the test user (the lab
-    runs as uid 10001) with the container paths mapped to the test files."""
+def local_helper(db, top=None):
+    """db_helper stand-in for tests: the same child code (prelude included), run locally with the container paths
+    mapped to the test files; as the test user, or as root like the container (dropped to uid 10001, RC-111: CI runs
+    the suite with sudo). top = the test's temp root (default: the database's directory), see helper_standin."""
     def run(image, code, args, timeout, out_dir=None, memory="256m", heartbeat=None):
         R.helper_argv(image, "t", code, args, out_dir, memory)          # same image validation as the real one
-        a = [db if x == R.HELPER_DB else (out_dir + x[len(R.HELPER_OUT):] if out_dir and x.startswith(R.HELPER_OUT + "/")
-                                         else x) for x in args]
-        return R.run_streaming([sys.executable, "-I", "-c", R._CHILD_PRELUDE + code, *a], timeout, heartbeat)
+        return HS.run_child(R, code, args, timeout, db, top or os.path.dirname(db), out_dir, heartbeat)
     return run
 
 
@@ -505,6 +505,7 @@ class TestUpdateFlow(_Tree):
         c.commit()
         self.live = c
         self.addCleanup(c.close)
+        HS.give_to_helper(R, self.db)                   # as root: owned by 10001, as the console volume (RC-111)
         self.unit = os.path.join(self.root, "redpot.service")
         open(self.unit, "w").write("[Unit]\n")
         self.calls = []
@@ -521,7 +522,7 @@ class TestUpdateFlow(_Tree):
         s = contextlib.ExitStack()
         for name, val in (("VERSION", "1.0.2"), ("IMAGE", "rpot:1.0.2"), ("REGISTRY_IMAGE", "ghcr.io/x:1.0.2"),
                           ("A", ns(dir=self.d, **a)), ("_fs", fake_fs(tab)), ("_db_path", lambda k, d: self.db),
-                          ("db_helper", local_helper(self.db)), ("DECOY_UID", os.geteuid()),
+                          ("db_helper", local_helper(self.db, self.root)), ("DECOY_UID", HS.helper_uid(R)),
                           ("_update_manager", upd), ("_detect_install", lambda: ("manager", self.d)),
                           ("_existing_manager", lambda d: {}), ("ensure_docker", lambda: None),
                           ("ensure_image", lambda: None), ("_installed_edition", lambda img: "community"),
@@ -1173,6 +1174,8 @@ class TestDbHelperHardening(unittest.TestCase):
     def prelude(self, uid=None):
         ns_ = {}
         exec(R._CHILD_PRELUDE.replace(f"UID = {R.DECOY_UID}", f"UID = {UID if uid is None else uid}"), ns_)
+        if ROOT_HOST:       # RC-111: in-process as root (CI): the fd checks are under test here, the root refusal is
+            ns_["os"] = HS.NonRootOs(R.DECOY_UID)       # covered by test_child_refuses_root; the child sees uid 10001
         return ns_
 
     def mkdb(self):
