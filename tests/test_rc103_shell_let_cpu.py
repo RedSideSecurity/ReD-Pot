@@ -288,7 +288,10 @@ class TestConcurrency(Base):
             th.join(5)
         ratio = ticks[0] / max(1.0, wall / 0.0101)
         print(f"\nRC-103 find PoC: cpu={cpu:.2f}s wall={wall:.2f}s ticks={ticks[0]} ratio={ratio:.2f}")
-        self.assertTrue(out.endswith("Killed\n"))
+        # On a fast CPU the 256 finds can finish inside the budget; then there is nothing to kill. Either way the
+        # line's CPU stays bounded: killed near LINE_CPU, or done below it.
+        if not out.endswith("Killed\n"):
+            self.assertLess(cpu, sh.LINE_CPU)
         self.assertLess(cpu, 2 * sh.LINE_CPU)
         self.assertGreater(ratio, 0.4)
         self.assertEqual(sh.run("echo ok"), "ok\n")
